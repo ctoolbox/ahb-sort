@@ -229,6 +229,64 @@ static void pat_zigzag(uint64_t *out, size_t count, uint64_t top) {
     }
 }
 
+// Descending runs of 1000 elements, each starting at a random 30-bit value
+static void pat_descending_runs(uint64_t *out, size_t count, uint64_t top) {
+    (void)top;
+    uint64_t base = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (i % 1000 == 0) base = 10000 + (next_u64() & 0x3FFFFFFF);
+        out[i] = base - (i % 1000) * 10;
+    }
+}
+
+// A counter with its 20 low bits reversed, times 200: looks random to a
+// sample, yet neighbours share their low bits
+static void pat_bit_reversed(uint64_t *out, size_t count, uint64_t top) {
+    (void)top;
+    for (size_t i = 0; i < count; i++) {
+        uint64_t x = i, reversed = 0;
+        for (int k = 0; k < 20; k++) {
+            reversed = (reversed << 1) | (x & 1);
+            x >>= 1;
+        }
+        out[i] = reversed * 200;
+    }
+}
+
+// Values crowding round the middle of a 30-bit range with long tails on both
+// sides: the distance from the middle is a random number of random bits
+static void pat_heavy_tails(uint64_t *out, size_t count, uint64_t top) {
+    (void)top;
+    for (size_t i = 0; i < count; i++) {
+        uint64_t distance = (next_u64() & 0x1FFFFFFF) >> (next_u64() % 29);
+        out[i] = (next_u64() & 1) ? 0x20000000 + distance : 0x20000000 - distance;
+    }
+}
+
+// One element in three has the same value, the rest are random 30-bit values
+static void pat_third_one_value(uint64_t *out, size_t count, uint64_t top) {
+    (void)top;
+    for (size_t i = 0; i < count; i++) out[i] = next_u64() % 3 == 0 ? 123456789 : next_u64() & 0x3FFFFFFF;
+}
+
+// Ascending in steps of 64 with each element up to ten places out of position
+static void pat_nearly_sorted_wide(uint64_t *out, size_t count, uint64_t top) {
+    (void)top;
+    for (size_t i = 0; i < count; i++) out[i] = i * 64 + next_u64() % 640;
+}
+
+// Ascending overall with each element up to 64 places out of position
+static void pat_locally_shuffled(uint64_t *out, size_t count, uint64_t top) {
+    (void)top;
+    for (size_t i = 0; i < count; i++) out[i] = i * 100 + next_u64() % 6400;
+}
+
+// 99% of the elements in a range of 1000, the rest anywhere in 30 bits
+static void pat_bulk_and_outliers(uint64_t *out, size_t count, uint64_t top) {
+    (void)top;
+    for (size_t i = 0; i < count; i++) out[i] = next_u64() % 100 == 0 ? next_u64() & 0x3FFFFFFF : next_u64() % 1000;
+}
+
 // Rising over the first half and falling over the second
 static void pat_organ_pipe(uint64_t *out, size_t count, uint64_t top) {
     const uint64_t scale = top / (count + 1);
@@ -332,6 +390,13 @@ static const struct {
     {"interleaved up and down", pat_interleaved_up_down},
     {"three rising sequences", pat_three_rising},
     {"zigzag", pat_zigzag},
+    {"descending runs", pat_descending_runs},
+    {"bit-reversed counter", pat_bit_reversed},
+    {"heavy tails", pat_heavy_tails},
+    {"one third one value", pat_third_one_value},
+    {"nearly sorted, wide", pat_nearly_sorted_wide},
+    {"locally shuffled", pat_locally_shuffled},
+    {"bulk and outliers", pat_bulk_and_outliers},
     {"sorted, skewed, with swaps", pat_sorted_skewed_with_swaps},
     {"late surprise", pat_late_surprise},
     {"already sorted", pat_sorted},
@@ -364,12 +429,20 @@ static const struct {
     {"interleaved up and down", pat_interleaved_up_down},
     {"three rising sequences", pat_three_rising},
     {"zigzag", pat_zigzag},
+    {"descending runs", pat_descending_runs},
+    {"bit-reversed counter", pat_bit_reversed},
+    {"heavy tails", pat_heavy_tails},
+    {"one third one value", pat_third_one_value},
+    {"nearly sorted, wide", pat_nearly_sorted_wide},
+    {"locally shuffled", pat_locally_shuffled},
+    {"bulk and outliers", pat_bulk_and_outliers},
     {"sorted, skewed, with swaps", pat_sorted_skewed_with_swaps},
     {"late surprise", pat_late_surprise},
     {"nearly sorted", pat_nearly_sorted},
     {"cluster hidden from sample", pat_cluster_hidden_from_sample},
     {"range == 2 * count", pat_range_twice_count},
     {"extremes", pat_extremes},
+    {"reversed", pat_reversed},
 };
 
 static const size_t large_counts[] = {300000, 2500000};
@@ -549,6 +622,37 @@ int main(void) {
                        types[t].name, count, (unsigned long long)seed);
             }
         }
+    }
+
+    // Allocation failures on a large array whose buckets come out crowded, so
+    // that the sort leaves the bucket route for the radix sort part-way
+    {
+        enum { CROWDED_COUNT = 200000 };
+        uint64_t *offsets = malloc(CROWDED_COUNT * sizeof(uint64_t));
+        uint64_t *sorted = malloc(CROWDED_COUNT * sizeof(uint64_t));
+        if (!offsets || !sorted) {
+            fprintf(stderr, "out of memory\n");
+            return 2;
+        }
+        pat_heavy_tails(offsets, CROWDED_COUNT, 0);
+        memcpy(sorted, offsets, CROWDED_COUNT * sizeof(uint64_t));
+        qsort(sorted, CROWDED_COUNT, sizeof(uint64_t), compare_u64);
+        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+            for (long first = 0; first < 4; first++) {
+                allocation_index = 0;
+                fail_first = fail_last = first;
+                int ok = types[t].check(offsets, sorted, CROWDED_COUNT);
+                fail_first = fail_last = -1;
+
+                checks++;
+                if (!ok) {
+                    failures++;
+                    printf("FAIL: %s, allocation %ld failing, crowded buckets\n", types[t].name, first);
+                }
+            }
+        }
+        free(offsets);
+        free(sorted);
     }
 
     // Allocation failures: the array must still end up sorted

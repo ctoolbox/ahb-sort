@@ -15,35 +15,58 @@ otherwise; the README has the full tables.
 
 ## 1. Known slow cases
 
-- [ ] **Descending runs of 1,000.** 60 ms, 3x slower than a three-pass radix
-  sort. The sample marks the data as ordered and keeps the bucket route, but
-  descending runs reach the final insertion pass in the worst order. Idea:
-  treat descending runs separately from ascending ones.
-- [ ] **Bit-reversed counter.** 32 ms, 2.6x slower than the version before the
-  radix route (12 ms). It looks random to the sample, so it is radix sorted,
-  and the plain radix sorts are equally slow on it. The cause is not known:
-  profile first. Bailing out when digit counts come out nearly equal was
-  tried; it helped at 5M and hurt at 1M.
-- [ ] **Repeated values over a wide range.** "One third one value" is 0.6x and
-  "half duplicates" 0.67x against the three-pass radix sort. The sample sees
-  repeats and keeps the buckets where the radix sort would win.
-- [ ] **Heavy tails.** Cauchy-distributed values are 0.64x against the
-  three-pass radix sort.
-- [ ] **Smaller arrays.** At 100,000 elements "three clusters" is 1.25x slower
-  and "sorted, 25% random" 1.14x slower than the version before the radix
-  route.
+Against a three-pass radix sort unless stated; below 1 means AHB Sort is slower.
+
+- [ ] **A hashed counter at 5M elements** (`i * 2654435761`): 0.50x, 24.7 ms
+  against 12.3. Found by the fifth shape set and not looked into yet. At 1M
+  and 100,000 elements it is within 15%.
+- [ ] **Data dominated by one small value.** "90% one value" is 0.5x to 0.6x
+  of pdqsort at every size and "Zipf-like" 0.4x at 100,000. Most elements
+  land in one or two buckets, so every counter update waits on the last.
+  Idea: split off the dense bulk first and count it (see section 3).
+- [ ] **Mixed arrays where the sample sees repeats.** "One third one value"
+  is 0.63x at 1M and 100,000; "half few-distinct, half random" 0.7x to 0.8x
+  at every size; "half duplicates" 0.85x at 100,000. Fixed only above 2^21
+  elements, where the bucket count is limited and the check after counting
+  can tell.
+- [ ] **Many narrow clusters.** "Sawtooth" (1,000 clusters) is 0.56x at
+  100,000 and 0.79x at 1M. The array arrives in rising order, which blocks
+  the exit to the radix route, but each bucket then holds elements from
+  thousands of cycles.
+- [ ] **Heavy tails and skew at 100,000 elements.** "Cauchy tails" 0.67x,
+  "log-uniform" 0.73x, "two clusters" 0.73x, "two far bands" 0.68x at 1M.
+  At these sizes fewer than 512 buckets are crowded, so the exit to the
+  radix route does not fire.
+- [ ] **"Random walk" at 1M**: 0.61x. Not looked into.
+- [ ] **A few thousand distinct values** ("5000 distinct"): 0.76x of the
+  previous version at 5M. A deliberate trade against arrays that are half
+  duplicates, which look the same after counting.
+- [ ] **Radix passes on data a few places out of position.** A radix sort,
+  ours included, takes 25 to 50 ms at 5M on `i * 64 + noise`, against 12 ms
+  for random data. The sort avoids the radix route there, but the cause is
+  not understood.
+
+Fixed:
+
+- [x] Bit-reversed counter: 31.9 ms to 11.9 ms at 5M.
+- [x] Descending runs of 1,000: 59.9 ms to 10.8 ms at 5M.
+- [x] Cauchy tails, half duplicates and one third one value at 5M: 1.6x to
+  1.8x faster, now level with the radix sort.
 
 ## 2. Measurement that stays in the repository
 
-- [ ] Check in the four shape sets and their timing harnesses. They exist only
-  as scratch files today.
-- [ ] Check in the randomized comparison against `qsort` (all four element
-  types, ranges of 8 to 64 bits, values at the type limits).
-- [ ] Build the `baselines` target in CI.
+- [x] All five shape sets are in `experiments/baselines.cpp`, selected with
+  `--set`; `make compare REF=<revision>` times an earlier header alongside.
+- [x] The randomized comparison against `qsort` is `make fuzz`.
+- [ ] Build the `baselines` and `fuzz` targets in CI.
 - [ ] Bring `experiments/variant_bench.c` in line with the header: either add
   the radix route as an option or retire its "current" variant.
-- [ ] Write a fifth shape set and keep it unseen until the items in section 1
-  are finished.
+- [ ] Give the baselines program a timer that repeats small arrays; below
+  about 30,000 elements a single sort is too short to time, and those sizes
+  were measured with a scratch program.
+- [ ] Write a sixth shape set before the next round of changes. The fifth has
+  now been looked at once and its slow cases are listed above, so fixing them
+  turns it into a tuning set.
 
 ## 3. Optimization ideas
 
@@ -75,10 +98,14 @@ Listed in the order they will be tried.
   The switch is abrupt (about two million buckets just below it, about 512
   just above) and counts elements, so 64-bit arrays switch at twice the
   memory. Try a rule based on bytes of working set.
-- [ ] **Independent counter lanes** in the dense counting path and the sparse
-  path: several histograms filled in turn and summed afterwards, to break the
-  dependency when the same counter is hit repeatedly. Low effort; the
-  narrow-range input is already the fastest case, so the gain may be small.
+- [x] **Independent counter lanes**: done for the radix route (two sets of
+  counters) and, as loops chosen per pass, for the bucket route.
+- [ ] **The same for the counting and sparse paths**, where a repeated value
+  still makes each update wait on the last.
+- [ ] **Split off a dense bulk.** When the sample shows most elements inside
+  a narrow range, partition into below, inside and above, count the inside
+  and sort the rest. Aimed at "cluster + 1% outliers" at 5M (19.6 ms, the
+  slowest of the six main inputs), "90% one value" and "Zipf-like".
 - [ ] **Timing on a second machine.** Every constant was tuned on one CPU.
   Time the sort on an x86 machine before deciding whether cache sizes need
   to be read at run time.
@@ -101,7 +128,7 @@ Listed in the order they will be tried.
 
 Targets set by the second review, for wide random data at 5M elements:
 
-- [x] Under 15 ms, level with a radix sort: now 12.0 ms.
+- [x] Under 15 ms, level with a radix sort: now 11.6 ms.
 - [ ] Under 10 ms, set as a research goal.
 
 ## 4. Further out
@@ -131,6 +158,9 @@ Targets set by the second review, for wide random data at 5M elements:
 - Recognition of ordered input from the sample: rising and falling stretches,
   sorted runs, organ-pipe shapes.
 - Radix route for wide data with no order or repetition.
+- Radix and bucket passes that pick their loop from how often neighbours
+  share a bucket; a check on the real bucket sizes after counting; reversal
+  of descending input and descending buckets.
 - Stronger baselines: `std::sort`, pdqsort, ska_sort and two radix sorts.
 
 ## Tried and not adopted
@@ -141,3 +171,6 @@ Targets set by the second review, for wide random data at 5M elements:
 - Rank prediction (bucket boundaries from the sample's distribution): 12–20%
   faster on skewed data, 15% slower on uniform data.
 - Leaving the radix route when digit counts are nearly equal.
+- Counting sort for nearly sorted data with a range under 2n.
+- Reading the four quarters of the array in step on every input.
+- Sending all data that is sorted in the large to the radix route.
