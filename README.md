@@ -291,14 +291,7 @@ make variants   # timing comparison of experimental variants (see experiments/)
 
 ## Future Improvements 🔮
 
-Potential areas for further optimization:
-- Recognising short sorted runs that start at random values, and very regular data such as a bit-reversed counter
-- A radix route for ranges wider than 33 bits
-- Choosing the thresholds from the machine's cache sizes instead of fixed array sizes, and checking them on x86
-- Putting the check sets of input shapes in the repository
-- Sorting records by an integer key
-- SIMD operations integration
-- Parallel processing support
+The planned work, in order, is in [ROADMAP.md](ROADMAP.md): the known slow cases first, then keeping the check harnesses in the repository, then the remaining optimization ideas.
 
 ## Contributing
 
