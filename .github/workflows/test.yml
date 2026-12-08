@@ -18,3 +18,9 @@ jobs:
         run: make test CC=${{ matrix.cc }}
       - name: Build the benchmark and the variant harness
         run: make release release/variant_bench CC=${{ matrix.cc }}
+      - name: Randomized comparison against qsort
+        run: make fuzz CC=${{ matrix.cc }}
+      - name: Build the baselines comparison and check every sort's output
+        run: |
+          make release/baselines
+          ./release/baselines --set all 20000

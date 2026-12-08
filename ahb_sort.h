@@ -90,6 +90,20 @@ static inline void AHB_Sort(int *arr, int size) {
 #define AHB_INSERTION_FN AHB_CONCAT(ahb_insertion_sort_, AHB_SUFFIX)
 #define AHB_COMPARE_FN AHB_CONCAT(ahb_compare_, AHB_SUFFIX)
 #define AHB_SPARSE_FN AHB_CONCAT(ahb_sparse_sort_, AHB_SUFFIX)
+#define AHB_RADIX_FN AHB_CONCAT(ahb_radix_sort_, AHB_SUFFIX)
+#define AHB_BULK_FN AHB_CONCAT(ahb_bulk_sort_, AHB_SUFFIX)
+
+/* Radix sort: at most three passes of at most 11 bits. Evenly spread data
+ * goes that way only from 65536 elements; below that, one bucket per element
+ * and a final insertion pass are faster. */
+#define AHB_RADIX_DIGIT 11
+#define AHB_RADIX_MAX_PASSES 3
+#define AHB_RADIX_SPREAD_MIN ((size_t)65536)
+#define AHB_LOCAL_ORDER 144
+#define AHB_BULK_MIN ((size_t)4096)
+#define AHB_LOOK_MIN ((size_t)16384)
+#define AHB_FEW_BUCKETS 512
+#define AHB_CROWDED 32
 
 /* Slot of a value in the 4096-slot table of the sparse sort */
 #define AHB_HASH(x) ((size_t)(((uint64_t)(AHB_U)(x) * 0x9E3779B97F4A7C15ULL) >> 52))
@@ -169,6 +183,192 @@ static int AHB_SPARSE_FN(AHB_T *arr, size_t count, size_t *scanned) {
     return sorted;
 }
 
+/* LSD radix sort for wide data: sorts on (value - min_u), which fits in
+ * `bits` bits, in passes of equal width of at most AHB_RADIX_DIGIT bits. All
+ * the digit counts are gathered in one pass over the data, and a pass in
+ * which every element has the same digit is skipped. Returns 0 without
+ * touching the array if the scratch space cannot be allocated.
+ *
+ * A counter that is read straight after it was written has to wait for that
+ * write, so runs of elements with the same digit slow a plain radix sort to
+ * less than half its speed. Two things keep such runs apart: the counting
+ * pass alternates between two sets of counters, and a pass whose neighbours
+ * often share a digit is written from both ends of the array at once, the
+ * front half filling each bucket upwards and the back half downwards. */
+static int AHB_RADIX_FN(AHB_T *arr, size_t count, AHB_U min_u, unsigned bits) {
+    const unsigned passes = (bits + AHB_RADIX_DIGIT - 1) / AHB_RADIX_DIGIT;
+    const unsigned digit = (bits + passes - 1) / passes;
+    const size_t table = (size_t)1 << digit;
+    const AHB_U mask = (AHB_U)(table - 1);
+    const size_t table_bytes = (2 * passes + 1) * table * sizeof(uint32_t);
+    char *memory = (char *)malloc(count * sizeof(AHB_T) + table_bytes);
+    if (!memory) return 0;
+    AHB_T *source = arr, *target = (AHB_T *)memory;
+    uint32_t *counts = (uint32_t *)(memory + count * sizeof(AHB_T));
+    uint32_t *lane = counts + passes * table;
+    uint32_t *ends = lane + passes * table;
+    memset(counts, 0, table_bytes);
+    size_t i;
+    unsigned p;
+    if (passes == 3) {
+        uint32_t *c0 = counts, *c1 = counts + table, *c2 = counts + 2 * table;
+        uint32_t *l0 = lane, *l1 = lane + table, *l2 = lane + 2 * table;
+        for (i = 0; i + 1 < count; i += 2) {
+            AHB_U key = (AHB_U)arr[i] - min_u, key2 = (AHB_U)arr[i + 1] - min_u;
+            c0[key & mask]++;
+            c1[(key >> digit) & mask]++;
+            c2[(key >> (2 * digit)) & mask]++;
+            l0[key2 & mask]++;
+            l1[(key2 >> digit) & mask]++;
+            l2[(key2 >> (2 * digit)) & mask]++;
+        }
+    } else if (passes == 2) {
+        uint32_t *c0 = counts, *c1 = counts + table;
+        uint32_t *l0 = lane, *l1 = lane + table;
+        for (i = 0; i + 1 < count; i += 2) {
+            AHB_U key = (AHB_U)arr[i] - min_u, key2 = (AHB_U)arr[i + 1] - min_u;
+            c0[key & mask]++;
+            c1[(key >> digit) & mask]++;
+            l0[key2 & mask]++;
+            l1[(key2 >> digit) & mask]++;
+        }
+    } else {
+        for (i = 0; i + 1 < count; i += 2) {
+            counts[((AHB_U)arr[i] - min_u) & mask]++;
+            lane[((AHB_U)arr[i + 1] - min_u) & mask]++;
+        }
+    }
+    if (i < count) {
+        AHB_U key = (AHB_U)arr[i] - min_u;
+        for (p = 0; p < passes; p++) counts[p * table + ((key >> (p * digit)) & mask)]++;
+    }
+    for (i = 0; i < passes * table; i++) counts[i] += lane[i];
+
+    for (p = 0; p < passes; p++) {
+        uint32_t *c = counts + p * table;
+        const unsigned shift = p * digit;
+        if (c[(((AHB_U)source[0] - min_u) >> shift) & mask] == count) continue;
+        uint32_t total = 0;
+        for (size_t b = 0; b < table; b++) {
+            uint32_t n = c[b];
+            c[b] = total;
+            total += n;
+            ends[b] = total;
+        }
+
+        /* How often do neighbours share this digit? On arrays of 16384
+         * elements or more, look at about 256 places. */
+        const size_t stride = count / 256;
+        size_t same = 0, near = 0, checked = 1;
+        for (i = 0; count >= AHB_LOOK_MIN && i + 4 < count; i += stride) {
+            const AHB_U d = (((AHB_U)source[i] - min_u) >> shift) & mask;
+            const int next = ((((AHB_U)source[i + 1] - min_u) >> shift) & mask) == d;
+            same += (size_t)next;
+            near += (size_t)(next | (((((AHB_U)source[i + 2] - min_u) >> shift) & mask) == d) |
+                             (((((AHB_U)source[i + 3] - min_u) >> shift) & mask) == d) |
+                             (((((AHB_U)source[i + 4] - min_u) >> shift) & mask) == d));
+            checked++;
+        }
+
+        if (near * 8 < checked) {
+            for (i = 0; i < count; i++) {
+                AHB_T value = source[i];
+                target[c[(((AHB_U)value - min_u) >> shift) & mask]++] = value;
+            }
+        } else if (same * 8 >= checked * 7) {
+            /* Long runs of one digit: move each run as a block */
+            for (i = 0; i < count;) {
+                const AHB_U d = (((AHB_U)source[i] - min_u) >> shift) & mask;
+                size_t j = i + 1;
+                while (j < count && ((((AHB_U)source[j] - min_u) >> shift) & mask) == d) j++;
+                memcpy(target + c[d], source + i, (j - i) * sizeof(AHB_T));
+                c[d] += (uint32_t)(j - i);
+                i = j;
+            }
+        } else {
+            size_t low = 0, high = count - 1;
+            for (; low < high; low++, high--) {
+                AHB_T front = source[low], back = source[high];
+                target[c[(((AHB_U)front - min_u) >> shift) & mask]++] = front;
+                target[--ends[(((AHB_U)back - min_u) >> shift) & mask]] = back;
+            }
+            if (low == high) {
+                AHB_T value = source[low];
+                target[c[(((AHB_U)value - min_u) >> shift) & mask]++] = value;
+            }
+        }
+        AHB_T *swap = source;
+        source = target;
+        target = swap;
+    }
+    if (source != arr) memcpy(arr, source, count * sizeof(AHB_T));
+    free(memory);
+    return 1;
+}
+
+static inline void AHB_SORT_FN(AHB_T *arr, size_t count);
+
+/* Sort for arrays whose bulk sits in a narrow band of values, with the rest
+ * anywhere: [low, low + width] is the band, as offsets from min_u. One pass
+ * counts the elements inside the band and copies the others aside; the
+ * others are then sorted on their own and everything is written back in
+ * order. The counting uses four sets of counters in turn, so that a value
+ * that repeats does not make each update wait for the one before it.
+ *
+ * Returns 0, leaving the array untouched, if more than half the elements
+ * turn out to lie outside the band or the memory cannot be allocated. */
+static int AHB_BULK_FN(AHB_T *arr, size_t count, AHB_U min_u, AHB_U low, AHB_U width) {
+    const size_t slots = (size_t)width + 2; /* one per value, and one spare for outsiders */
+    const size_t outside_bytes = count * sizeof(AHB_T);
+    char *memory = (char *)malloc(outside_bytes + 4 * slots * sizeof(uint32_t));
+    if (!memory) return 0;
+    AHB_T *outside = (AHB_T *)memory;
+    uint32_t *c0 = (uint32_t *)(memory + outside_bytes), *c1 = c0 + slots, *c2 = c1 + slots, *c3 = c2 + slots;
+    memset(c0, 0, 4 * slots * sizeof(uint32_t));
+    const AHB_U base = min_u + low;
+    const size_t spare = (size_t)width + 1;
+    size_t kept = 0, i = 0;
+
+#define AHB_BULK_STEP(counters, value)                         \
+    do {                                                       \
+        const AHB_U offset = (AHB_U)(value) - base;            \
+        const int inside = offset <= width;                    \
+        counters[inside ? (size_t)offset : spare]++;           \
+        outside[kept] = (value);                               \
+        kept += (size_t)!inside;                               \
+    } while (0)
+
+    for (; i + 4 <= count; i += 4) {
+        AHB_BULK_STEP(c0, arr[i]);
+        AHB_BULK_STEP(c1, arr[i + 1]);
+        AHB_BULK_STEP(c2, arr[i + 2]);
+        AHB_BULK_STEP(c3, arr[i + 3]);
+    }
+    for (; i < count; i++) AHB_BULK_STEP(c0, arr[i]);
+#undef AHB_BULK_STEP
+
+    if (kept > count / 2) {
+        free(memory);
+        return 0;
+    }
+
+    /* Sort the outsiders; those below the band come first */
+    AHB_SORT_FN(outside, kept);
+    size_t below = 0;
+    while (below < kept && (AHB_U)outside[below] - min_u < low) below++;
+
+    AHB_T *out = arr;
+    memcpy(out, outside, below * sizeof(AHB_T));
+    out += below;
+    for (size_t v = 0; v <= (size_t)width; v++) {
+        AHB_T value = (AHB_T)(base + (AHB_U)v);
+        for (uint32_t c = c0[v] + c1[v] + c2[v] + c3[v]; c > 0; c--) *out++ = value;
+    }
+    memcpy(out, outside + below, (kept - below) * sizeof(AHB_T));
+    free(memory);
+    return 1;
+}
+
 /* Main sorting function */
 static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
     if (count <= 1) return;
@@ -186,6 +386,20 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
         }
     }
     if (is_sorted) return;
+
+    /* A descending sequence only needs turning round */
+    if (arr[1] < arr[0]) {
+        size_t k = 2;
+        while (k < count && arr[k] <= arr[k - 1]) k++;
+        if (k == count) {
+            for (size_t a = 0, b = count - 1; a < b; a++, b--) {
+                AHB_T swap = arr[a];
+                arr[a] = arr[b];
+                arr[b] = swap;
+            }
+            return;
+        }
+    }
 
     /* Bucket counters are 32-bit to keep the bookkeeping small */
     if (count > UINT32_MAX) {
@@ -254,6 +468,31 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
         }
     }
 
+    /* A dense bulk with a wide rest: if 48 of the 64 samples fit in a band
+     * narrower than an eighth of the element count, and than a sixteenth of
+     * the whole range, count the band and sort only what falls outside it.
+     * This comes before the plain counting path, which would otherwise
+     * count over the whole range for the sake of a few stray values. The band is stretched over any further
+     * samples that still fit, and padded a little, since the sample's
+     * extremes fall short of the band's real edges. */
+    if (count >= AHB_BULK_MIN) {
+        const AHB_U limit = (AHB_U)(count / 8);
+        size_t first = 0;
+        for (i = 1; i + 47 < 64; i++) {
+            if ((AHB_U)sample[i + 47] - (AHB_U)sample[i] < (AHB_U)sample[first + 47] - (AHB_U)sample[first]) first = i;
+        }
+        size_t last = first + 47;
+        if ((AHB_U)sample[last] - (AHB_U)sample[first] < limit && (AHB_U)sample[last] - (AHB_U)sample[first] <= span / 16) {
+            while (first > 0 && (AHB_U)sample[last] - (AHB_U)sample[first - 1] < limit) first--;
+            while (last < 63 && (AHB_U)sample[last + 1] - (AHB_U)sample[first] < limit) last++;
+            AHB_U low = (AHB_U)sample[first] - min_u, high = (AHB_U)sample[last] - min_u;
+            const AHB_U pad = (high - low) / 8 + 1;
+            low = low > pad ? low - pad : 0;
+            high = span - high > pad ? high + pad : span;
+            if (AHB_BULK_FN(arr, count, min_u, low, high - low)) return;
+        }
+    }
+
     /* Narrow range: count each value and write the values straight back. No
      * scratch buffer or bucket pass. Used when the range holds at most
      * 2 * count possible values, or at most count if the data is evenly
@@ -278,6 +517,112 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
     size_t sparse_scanned = 0;
     if (repeats && AHB_SPARSE_FN(arr, count, &sparse_scanned)) return;
 
+    /* Wide data without repeats is radix sorted unless the elements arrive in
+     * order, which makes the bucket route below two to three times faster
+     * than a radix sort. Being sorted in the large is not enough for that:
+     * what counts is order between elements that are close together.
+     *
+     * local_order: in 64 windows of four consecutive elements, count how far
+     * the number of inversions (0 to 6) is from the 3 that random data
+     * averages. Random data scores about 75 in total, monotone stretches
+     * 192; 144 or more counts as ordered. So does an array in which nearly
+     * every element is smaller than the one eight places on (or nearly every
+     * one larger), which is how data a few places out of position looks. */
+    int keep_buckets = 0, local_order = 0, interleaved = 0;
+    if (count >= 1024) {
+        const size_t step = count / 64;
+        const AHB_U far_apart = span / 64;
+        unsigned score = 0, even_up = 0, odd_up = 0, far = 0, late = 0;
+        for (i = 0; i < 64; i++) {
+            const AHB_T *w = arr + i * step;
+            int inversions = (w[0] > w[1]) + (w[0] > w[2]) + (w[0] > w[3]) + (w[1] > w[2]) + (w[1] > w[3]) + (w[2] > w[3]);
+            score += (unsigned)(inversions > 3 ? inversions - 3 : 3 - inversions);
+            late += w[8] < w[0];
+            far += (w[0] > w[1] ? (AHB_U)w[0] - (AHB_U)w[1] : (AHB_U)w[1] - (AHB_U)w[0]) > far_apart;
+            if ((i * step) & 1) {
+                odd_up += w[0] < w[2];
+                even_up += w[1] < w[3];
+            } else {
+                even_up += w[0] < w[2];
+                odd_up += w[1] < w[3];
+            }
+        }
+        local_order = score >= AHB_LOCAL_ORDER || late <= 3 || late >= 61;
+
+        /* Interleaved sequences: neighbours are far apart in value, yet the
+         * array is ordered at a longer stride. Two sequences, each rising or
+         * falling, show up at stride two. */
+        if (far >= 32 && (even_up >= 48 || even_up <= 16) && (odd_up >= 48 || odd_up <= 16)) interleaved = 1;
+
+        /* A few interleaved rising (or falling) sequences: samples that are
+         * neighbours in value are then also in order of position. */
+        if (far >= 32 && !interleaved) {
+            unsigned char order[64];
+            unsigned forward = 0, backward = 0;
+            for (i = 0; i < 64; i++) {
+                AHB_T value = arr[i * step];
+                size_t j = i;
+                while (j > 0 && arr[order[j - 1] * step] > value) {
+                    order[j] = order[j - 1];
+                    j--;
+                }
+                order[j] = (unsigned char)i;
+            }
+            for (i = 1; i < 64; i++) {
+                if (order[i] > order[i - 1]) forward++;
+                else backward++;
+            }
+            if (forward >= 48 || backward >= 48) interleaved = 1;
+        }
+    }
+    /* Further reasons to keep the buckets, read off the sorted sample */
+    if (count >= 1024 && !repeats) {
+        keep_buckets = local_order || interleaved;
+
+        /* Data packed into a few clusters is better served by buckets */
+        if (!keep_buckets) {
+            const AHB_U cell = span / 8192 + 1;
+            unsigned occupied = 1;
+            for (i = 1; i < 64; i++) {
+                if (((AHB_U)sample[i] - min_u) / cell != ((AHB_U)sample[i - 1] - min_u) / cell) occupied++;
+            }
+            if (occupied < 32) keep_buckets = 1;
+        }
+
+        /* The middle half of the sample spans fewer values than an eighth
+         * of the element count: the bulk of the data is dense, and buckets
+         * followed by counting handle that better */
+        if ((AHB_U)sample[47] - (AHB_U)sample[16] < (AHB_U)(count / 8)) keep_buckets = 1;
+
+        /* A few thousand distinct values slip past 64 samples. On a large
+         * array, look for repeats among 256 more. */
+        if (!keep_buckets && count >= 65536) {
+            AHB_T more[256];
+            const size_t wide_step = count / 256;
+            for (i = 0; i < 256; i++) {
+                AHB_T value = arr[i * wide_step + wide_step / 2];
+                size_t j = i;
+                while (j > 0 && more[j - 1] > value) {
+                    more[j] = more[j - 1];
+                    j--;
+                }
+                more[j] = value;
+            }
+            for (i = 1; i < 256; i++) {
+                if (more[i] == more[i - 1]) keep_buckets = 1;
+            }
+        }
+    }
+
+    /* The radix sort handles ranges of up to 33 bits. Anything wider goes
+     * through the buckets, whose recursive calls get narrower ranges. */
+    unsigned bits = 1;
+    while (bits < sizeof(AHB_U) * 8 && (span >> bits) != 0) bits++;
+    const int radix_fits = count >= 1024 && bits <= AHB_RADIX_MAX_PASSES * AHB_RADIX_DIGIT;
+    if (radix_fits && count >= (spread ? AHB_RADIX_SPREAD_MIN : (size_t)1024) && !repeats && !keep_buckets) {
+        if (AHB_RADIX_FN(arr, count, min_u, bits)) return;
+    }
+
     /* Choose how many buckets to aim for.
      *
      *   - count / 2 by default.
@@ -299,9 +644,13 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
      *   - the sparse sort got through more than half the array before giving
      *     up: a few values dominate, and narrow buckets isolate those too. */
     size_t target = count / 2;
+    int capped = 0;
     if (spread) {
         target = count;
-        if (count > ((size_t)1 << 21) && !ordered) target = count / 4096;
+        if (count > ((size_t)1 << 21) && !ordered) {
+            target = count / 4096;
+            capped = 1;
+        }
     } else if (count > ((size_t)1 << 21) && !ordered && sparse_scanned <= count / 2) {
         const AHB_U wide_width = span / 8192 + 1;
         unsigned occupied = 1;
@@ -310,7 +659,10 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
                 occupied++;
             }
         }
-        if (occupied >= 32) target = 8192;
+        if (occupied >= 32) {
+            target = 8192;
+            capped = 1;
+        }
     }
 
     /* Round the bucket width up to a power of two so the bucket index is a
@@ -348,35 +700,129 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
 
     memset(positions, 0, bookkeeping_bytes);
 
-    /* Count elements per bucket */
-    i = 0;
-    for (; i + 4 <= count; i += 4) {
-        size_t b1 = AHB_BUCKET_OF(arr[i]);
-        size_t b2 = AHB_BUCKET_OF(arr[i + 1]);
-        size_t b3 = AHB_BUCKET_OF(arr[i + 2]);
-        size_t b4 = AHB_BUCKET_OF(arr[i + 3]);
-
-        positions[b1]++;
-        positions[b2]++;
-        positions[b3]++;
-        positions[b4]++;
+    /* How often do neighbouring elements share a bucket? A counter that is
+     * read straight after it was written has to wait for that write, so runs
+     * of elements in one bucket (sorted data, a value that repeats) make the
+     * plain loops below several times slower. On arrays of 16384 elements or
+     * more, look at about 256 places and pick the loop to suit:
+     *
+     *   rarely    one element at a time, in order;
+     *   mostly    a whole run at a time;
+     *   between   the four quarters of the array in step, so that a run
+     *             costs one counter update in four. Not used when elements a
+     *             quarter of the array apart often share a bucket: the
+     *             quarters would then wait on each other all the same, and
+     *             would mix up elements that arrive in sorted order. */
+    const size_t quarter = count / 4;
+    const size_t pair_stride = count / 256;
+    size_t same_bucket = 0, near_bucket = 0, far_bucket = 0, pairs = 1;
+    for (i = 0; count >= AHB_LOOK_MIN && i + 4 < count; i += pair_stride) {
+        const size_t b = AHB_BUCKET_OF(arr[i]);
+        const int next = AHB_BUCKET_OF(arr[i + 1]) == b;
+        same_bucket += (size_t)next;
+        near_bucket += (size_t)(next | (AHB_BUCKET_OF(arr[i + 2]) == b) | (AHB_BUCKET_OF(arr[i + 3]) == b) |
+                                (AHB_BUCKET_OF(arr[i + 4]) == b));
+        far_bucket += AHB_BUCKET_OF(arr[i + quarter < count ? i + quarter : i - quarter]) == b;
+        pairs++;
     }
-    for (; i < count; i++) {
-        positions[AHB_BUCKET_OF(arr[i])]++;
+    const int by_runs = same_bucket * 8 >= pairs * 7;
+    const int by_quarters = !by_runs && near_bucket * 8 >= pairs && far_bucket * 16 < pairs;
+    const AHB_T *const q1 = arr + quarter, *const q2 = arr + 2 * quarter, *const q3 = arr + 3 * quarter;
+
+    /* Count elements per bucket */
+    if (by_runs) {
+        for (i = 0; i < count;) {
+            const size_t b = AHB_BUCKET_OF(arr[i]);
+            size_t j = i + 1;
+            while (j < count && AHB_BUCKET_OF(arr[j]) == b) j++;
+            positions[b] += (uint32_t)(j - i);
+            i = j;
+        }
+    } else if (by_quarters) {
+        for (i = 0; i < quarter; i++) {
+            positions[AHB_BUCKET_OF(arr[i])]++;
+            positions[AHB_BUCKET_OF(q1[i])]++;
+            positions[AHB_BUCKET_OF(q2[i])]++;
+            positions[AHB_BUCKET_OF(q3[i])]++;
+        }
+        for (i = 4 * quarter; i < count; i++) positions[AHB_BUCKET_OF(arr[i])]++;
+    } else {
+        for (i = 0; i + 4 <= count; i += 4) {
+            size_t b1 = AHB_BUCKET_OF(arr[i]);
+            size_t b2 = AHB_BUCKET_OF(arr[i + 1]);
+            size_t b3 = AHB_BUCKET_OF(arr[i + 2]);
+            size_t b4 = AHB_BUCKET_OF(arr[i + 3]);
+
+            positions[b1]++;
+            positions[b2]++;
+            positions[b3]++;
+            positions[b4]++;
+        }
+        for (; i < count; i++) positions[AHB_BUCKET_OF(arr[i])]++;
     }
 
     /* Turn sizes into start offsets */
     uint32_t running_total = 0, largest_bucket = 0;
-    for (i = 0; i < bucket_count; i++) {
-        uint32_t bucket_size = positions[i];
-        largest_bucket = bucket_size > largest_bucket ? bucket_size : largest_bucket;
-        positions[i] = running_total;
-        running_total += bucket_size;
+    size_t used_buckets = 0, heavy_buckets = 0;
+    uint64_t squares = 0;
+    const int may_leave = radix_fits && !local_order && !interleaved;
+    if (may_leave) {
+        for (i = 0; i < bucket_count; i++) {
+            uint32_t bucket_size = positions[i];
+            largest_bucket = bucket_size > largest_bucket ? bucket_size : largest_bucket;
+            used_buckets += bucket_size != 0;
+            heavy_buckets += bucket_size > 64;
+            squares += (uint64_t)bucket_size * bucket_size;
+            positions[i] = running_total;
+            running_total += bucket_size;
+        }
+    } else {
+        for (i = 0; i < bucket_count; i++) {
+            uint32_t bucket_size = positions[i];
+            largest_bucket = bucket_size > largest_bucket ? bucket_size : largest_bucket;
+            positions[i] = running_total;
+            running_total += bucket_size;
+        }
+    }
+
+    /* The sizes are now known exactly, which the sample could only guess at.
+     * If they show that sorting the buckets will be slow, and the radix sort
+     * can take this range, hand the array to it before moving anything. */
+    if (may_leave) {
+        int crowded;
+        if (capped) {
+            crowded = used_buckets > AHB_FEW_BUCKETS;
+        } else {
+            crowded = heavy_buckets > AHB_FEW_BUCKETS && squares > (uint64_t)AHB_CROWDED * count;
+        }
+        if (crowded) {
+            free(memory);
+            if (!AHB_RADIX_FN(arr, count, min_u, bits)) qsort(arr, count, sizeof(AHB_T), AHB_COMPARE_FN);
+            return;
+        }
     }
 
     /* Distribute elements */
-    for (i = 0; i < count; i++) {
-        buckets[positions[AHB_BUCKET_OF(arr[i])]++] = arr[i];
+    if (by_runs) {
+        for (i = 0; i < count;) {
+            const size_t b = AHB_BUCKET_OF(arr[i]);
+            size_t j = i + 1;
+            while (j < count && AHB_BUCKET_OF(arr[j]) == b) j++;
+            memcpy(buckets + positions[b], arr + i, (j - i) * sizeof(AHB_T));
+            positions[b] += (uint32_t)(j - i);
+            i = j;
+        }
+    } else if (by_quarters) {
+        for (i = 0; i < quarter; i++) {
+            AHB_T v0 = arr[i], v1 = q1[i], v2 = q2[i], v3 = q3[i];
+            buckets[positions[AHB_BUCKET_OF(v0)]++] = v0;
+            buckets[positions[AHB_BUCKET_OF(v1)]++] = v1;
+            buckets[positions[AHB_BUCKET_OF(v2)]++] = v2;
+            buckets[positions[AHB_BUCKET_OF(v3)]++] = v3;
+        }
+        for (i = 4 * quarter; i < count; i++) buckets[positions[AHB_BUCKET_OF(arr[i])]++] = arr[i];
+    } else {
+        for (i = 0; i < count; i++) buckets[positions[AHB_BUCKET_OF(arr[i])]++] = arr[i];
     }
 
     if (spread && largest_bucket <= 64) {
@@ -407,6 +853,18 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
             bucket_start = bucket_end;
             if (bucket_size <= 1) continue;
 
+            /* A bucket filled from descending runs is the worst case for
+             * insertion sort, and slow in the recursive call too: turn it
+             * round first. Three elements in descending order are taken as
+             * the sign; if the guess is wrong the bucket still gets sorted. */
+            if (bucket_size >= 8 && bucket[0] > bucket[bucket_size / 2] &&
+                bucket[bucket_size / 2] > bucket[bucket_size - 1]) {
+                for (size_t a = 0, b = bucket_size - 1; a < b; a++, b--) {
+                    AHB_T swap = bucket[a];
+                    bucket[a] = bucket[b];
+                    bucket[b] = swap;
+                }
+            }
             if (bucket_size > threshold) {
                 AHB_SORT_FN(bucket, bucket_size);
             } else {
@@ -421,7 +879,17 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
 
 #undef AHB_BUCKET_OF
 #undef AHB_HASH
+#undef AHB_RADIX_DIGIT
+#undef AHB_RADIX_MAX_PASSES
+#undef AHB_RADIX_SPREAD_MIN
+#undef AHB_LOCAL_ORDER
+#undef AHB_BULK_MIN
+#undef AHB_LOOK_MIN
+#undef AHB_FEW_BUCKETS
+#undef AHB_CROWDED
 #undef AHB_SPARSE_FN
+#undef AHB_RADIX_FN
+#undef AHB_BULK_FN
 #undef AHB_COMPARE_FN
 #undef AHB_INSERTION_FN
 #undef AHB_SORT_FN

@@ -1,0 +1,475 @@
+// Times AHB Sort against stronger baselines than benchmark.c uses:
+//
+//   std::sort      the C++ standard library's comparison sort
+//   pdqsort        pattern-defeating quicksort (Orson Peters)
+//   ska_sort       in-place radix sort (Malte Skarupke)
+//   ska_sort_copy  the same author's out-of-place radix sort
+//   radix-256      the byte-wise LSD radix sort from benchmark.c
+//   radix-2048     an LSD radix sort with 11-bit digits: three passes
+//
+// pdqsort.h and ska_sort.hpp are not part of this repository. `make baselines`
+// downloads them into experiments/third_party/.
+//
+// The inputs are the six shapes of the main benchmark plus six sets of other
+// shapes. Each set was written to be an independent check and was then used
+// to tune or fix the sort, except where its comment says otherwise.
+//
+// Built with -DAHB_PREVIOUS, the program also times an earlier version of the
+// header, linked in as ahb_previous(); see `make compare` in the Makefile.
+//
+// Usage: baselines [--set NAME]... [size ...]
+//        sets: tuning set1 set2 set3 set4 set5 set6 all      default: tuning and set3
+//        default sizes: 100000 1000000 5000000
+
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <vector>
+
+#include "third_party/pdqsort.h"
+#include "third_party/ska_sort.hpp"
+
+extern "C" {
+#include "../ahb_sort.h"
+}
+
+// ---- Sorts -----------------------------------------------------------------
+
+static std::vector<int> scratch;  // for the sorts that take a caller's buffer
+
+static void run_ahb(int *a, int n) { AHB_Sort(a, n); }
+#ifdef AHB_PREVIOUS
+extern "C" void ahb_previous(int *, int);
+static void run_previous(int *a, int n) { ahb_previous(a, n); }
+#endif
+static void run_std(int *a, int n) { std::sort(a, a + n); }
+static void run_pdq(int *a, int n) { pdqsort(a, a + n); }
+static void run_ska(int *a, int n) { ska_sort(a, a + n); }
+
+static void run_ska_copy(int *a, int n) {
+    if (ska_sort_copy(a, a + n, scratch.data())) memcpy(a, scratch.data(), (size_t)n * sizeof(int));
+}
+
+// One byte per pass, as in benchmark.c. Passes where every element has the
+// same byte are skipped.
+static void run_radix_256(int *arr, int n) {
+    uint32_t *data = (uint32_t *)arr, *source = data, *target = (uint32_t *)scratch.data();
+    static size_t count[4][256];
+    memset(count, 0, sizeof(count));
+    for (int i = 0; i < n; i++) {
+        uint32_t v = data[i] ^ 0x80000000u;
+        data[i] = v;
+        count[0][v & 255]++;
+        count[1][(v >> 8) & 255]++;
+        count[2][(v >> 16) & 255]++;
+        count[3][v >> 24]++;
+    }
+    for (int pass = 0; pass < 4; pass++) {
+        int shift = pass * 8;
+        if (count[pass][(source[0] >> shift) & 255] == (size_t)n) continue;
+        size_t offsets[256], total = 0;
+        for (int b = 0; b < 256; b++) {
+            offsets[b] = total;
+            total += count[pass][b];
+        }
+        for (int i = 0; i < n; i++) target[offsets[(source[i] >> shift) & 255]++] = source[i];
+        std::swap(source, target);
+    }
+    if (source != data) memcpy(data, source, (size_t)n * sizeof(uint32_t));
+    for (int i = 0; i < n; i++) data[i] ^= 0x80000000u;
+}
+
+// 11 + 11 + 10 bits: three passes instead of four, with larger tables
+static void run_radix_2048(int *arr, int n) {
+    uint32_t *data = (uint32_t *)arr, *source = data, *target = (uint32_t *)scratch.data();
+    static const int shifts[3] = {0, 11, 22};
+    static const uint32_t masks[3] = {2047, 2047, 1023};
+    static size_t count[3][2048];
+    memset(count, 0, sizeof(count));
+    for (int i = 0; i < n; i++) {
+        uint32_t v = data[i] ^ 0x80000000u;
+        data[i] = v;
+        count[0][v & 2047]++;
+        count[1][(v >> 11) & 2047]++;
+        count[2][v >> 22]++;
+    }
+    for (int pass = 0; pass < 3; pass++) {
+        int shift = shifts[pass];
+        uint32_t mask = masks[pass];
+        if (count[pass][(source[0] >> shift) & mask] == (size_t)n) continue;
+        size_t total = 0;
+        for (uint32_t b = 0; b <= mask; b++) {
+            size_t c = count[pass][b];
+            count[pass][b] = total;
+            total += c;
+        }
+        for (int i = 0; i < n; i++) target[count[pass][(source[i] >> shift) & mask]++] = source[i];
+        std::swap(source, target);
+    }
+    if (source != data) memcpy(data, source, (size_t)n * sizeof(uint32_t));
+    for (int i = 0; i < n; i++) data[i] ^= 0x80000000u;
+}
+
+// The first entry is the one the others are compared against.
+static const struct {
+    const char *name;
+    void (*sort)(int *, int);
+} sorts[] = {
+    {"AHB", run_ahb},
+#ifdef AHB_PREVIOUS
+    {"previous", run_previous},
+#endif
+    {"std::sort", run_std},     {"pdqsort", run_pdq},        {"ska_sort", run_ska},
+    {"ska_copy", run_ska_copy}, {"radix256", run_radix_256}, {"radix2048", run_radix_2048},
+};
+static const int SORT_COUNT = (int)(sizeof(sorts) / sizeof(sorts[0]));
+
+// ---- Inputs ----------------------------------------------------------------
+
+static uint64_t rng_state;
+
+static uint32_t next_u32() {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 7;
+    rng_state ^= rng_state << 17;
+    return (uint32_t)(rng_state >> 16);
+}
+
+static double next_unit() { return (next_u32() + 1.0) / 4294967297.0; }
+
+static const double PI = 3.14159265358979323846;
+
+// The six shapes of the main benchmark. The sort's thresholds were tuned on these.
+static void in_range_1000(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(next_u32() % 1000); }
+static void in_range_1e9(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(next_u32() % 1000000000); }
+static void in_nearly_sorted(int *a, int n) { for (int i = 0; i < n; i++) a[i] = i + (int)(next_u32() % 10); }
+static void in_100_distinct(int *a, int n) {
+    int values[100];
+    for (int i = 0; i < 100; i++) values[i] = (int)next_u32();
+    for (int i = 0; i < n; i++) a[i] = values[next_u32() % 100];
+}
+static void in_exponential(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(-log(next_unit()) * 1e6); }
+static void in_cluster(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = next_u32() % 100 == 0 ? (int)(next_u32() % 1000000000) : (int)(next_u32() % 1000);
+}
+
+// Set 3: twelve shapes. Used to tune the conditions that choose the radix route.
+static void in_v_shape(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i < n / 2 ? n / 2 - i : i - n / 2) * 300; }
+static void in_four_waves(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(1e9 + 9e8 * sin(i * (8.0 * PI / n))); }
+static void in_forty_waves(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(1e9 + 9e8 * sin(i * (80.0 * PI / n))); }
+static void in_sorted_quarter_random(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = next_u32() % 4 == 0 ? (int)(next_u32() % ((uint32_t)n * 100)) : i * 100;
+}
+static void in_descending_5pct(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = next_u32() % 20 == 0 ? (int)(next_u32() % ((uint32_t)n * 100)) : (n - i) * 100;
+}
+static void in_locally_shuffled(int *a, int n) { for (int i = 0; i < n; i++) a[i] = i * 100 + (int)(next_u32() % 6400); }
+static void in_two_rising(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i & 1) ? 1000000000 + i * 50 : i * 50; }
+static void in_uniform_31bit(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(next_u32() >> 1); }
+static void in_triangular(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)((next_unit() + next_unit()) * 1e9); }
+static void in_three_runs(int *a, int n) {
+    int third = n / 3 + 1;
+    for (int i = 0; i < n; i++) a[i] = (i % third) * 300 + i / third;
+}
+static void in_sorted_prefix(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = i < n / 10 ? i * 1000 : (int)(next_u32() % 2000000000);
+}
+static void in_third_one_value(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = next_u32() % 3 == 0 ? 123456789 : (int)(next_u32() >> 1);
+}
+
+// Set 1: sixteen shapes. Used to fix the bucket limits.
+static void h_two_clusters(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (next_u32() & 1) ? (int)(next_u32() % 50000) : 900000000 + (int)(next_u32() % 50000); }
+static void h_ten_clusters(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(next_u32() % 10) * 100000000 + (int)(next_u32() % 1000000); }
+static void h_half_sorted(int *a, int n) { for (int i = 0; i < n; i++) a[i] = i < n / 2 ? i * 100 : (int)(next_u32() % 1000000000); }
+static void h_sorted_tail(int *a, int n) { for (int i = 0; i < n; i++) a[i] = i < n - n / 20 ? i * 100 : (int)(next_u32() % 1000000000); }
+static void h_reversed(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (n - i) * 100; }
+static void h_sawtooth(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i % 1000) * 1000000 + (int)(next_u32() % 1000); }
+static void h_runs(int *a, int n) { int base = 0; for (int i = 0; i < n; i++) { if (i % 4096 == 0) base = (int)(next_u32() % 1000000000); a[i] = base + (i % 4096) * 16; } }
+static void h_gaussian(int *a, int n) { for (int i = 0; i < n; i++) { double x = 0; for (int k = 0; k < 12; k++) x += next_unit(); a[i] = (int)(x / 12.0 * 2e9); } }
+static void h_quadratic(int *a, int n) { for (int i = 0; i < n; i++) { double u = next_unit(); a[i] = (int)(u * u * u * u * 2e9); } }
+static void h_zipf(int *a, int n) { for (int i = 0; i < n; i++) { double u = next_unit(); a[i] = (int)(1.0 / (u + 1e-9)) ; } }
+static void h_300_distinct(int *a, int n) { static int v[300]; for (int i = 0; i < 300; i++) v[i] = (int)(next_u32() >> 1); for (int i = 0; i < n; i++) a[i] = v[next_u32() % 300]; }
+static void h_late_distinct(int *a, int n) { static int v[200]; for (int i = 0; i < 200; i++) v[i] = (int)(next_u32() >> 1); for (int i = 0; i < n; i++) a[i] = i < n - n / 50 ? v[next_u32() % 200] : (int)(next_u32() >> 1); }
+static void h_low_bits_zero(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)((next_u32() >> 1) & ~0xFFFFu); }
+static void h_range_10n(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(next_u32() % ((uint32_t)n * 10)); }
+static void h_timestamps(int *a, int n) { int t = 1700000000 - n * 3; for (int i = 0; i < n; i++) { t += (int)(next_u32() % 5); a[i] = t + (int)(next_u32() % 2000) - 1000; } }
+static void h_mostly_one(int *a, int n) { for (int i = 0; i < n; i++) a[i] = next_u32() % 10 ? 42 : (int)(next_u32() >> 1); }
+
+// Set 2: sixteen shapes. Used to fix the recognition of ordered input.
+static void f_three_clusters(int *a, int n) { for (int i = 0; i < n; i++) { uint32_t r = next_u32() % 100; int base = r < 80 ? 0 : r < 95 ? 300000000 : 1900000000; a[i] = base + (int)(next_u32() % 1000000); } }
+static void f_log_uniform(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)pow(2.0, next_unit() * 30.0); }
+static double gauss12() { double x = 0; for (int k = 0; k < 12; k++) x += next_unit(); return x - 6.0; }
+static void f_bimodal(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(((next_u32() & 1) ? 5e8 : 1.5e9) + gauss12() * 5e7); }
+static void f_interleaved(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i & 1) ? 1000000000 - i * 50 : i * 50; }
+static void f_organ_pipe(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i < n / 2 ? i : n - i) * 200; }
+static void f_blocks_reversed(int *a, int n) { for (int i = 0; i < n; i++) { int block = i / 65536; a[i] = (n / 65536 - block) * 6553600 + (i % 65536) * 100; } }
+static void f_5000_distinct(int *a, int n) { static int v[5000]; for (int i = 0; i < 5000; i++) v[i] = (int)(next_u32() >> 1); for (int i = 0; i < n; i++) a[i] = v[next_u32() % 5000]; }
+static void f_257_distinct(int *a, int n) { static int v[257]; for (int i = 0; i < 257; i++) v[i] = (int)(next_u32() >> 1); for (int i = 0; i < n; i++) a[i] = v[next_u32() % 257]; }
+static void f_extremes(int *a, int n) { for (int i = 0; i < n; i++) { uint32_t r = next_u32() % 2000; a[i] = r == 0 ? INT_MIN : r == 1 ? INT_MAX : (int)(next_u32() % 100000000); } }
+static void f_stride_1000(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(next_u32() % 2000000) * 1000; }
+static void f_range_100n(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(next_u32() % ((uint32_t)n * 100)); }
+static void f_every_tenth(int *a, int n) { for (int i = 0; i < n; i++) a[i] = i % 10 == 0 ? (int)(next_u32() % ((uint32_t)n * 100)) : i * 100; }
+static void f_random_walk(int *a, int n) { int x = 1000000000; for (int i = 0; i < n; i++) { x += (int)(next_u32() % 2001) - 1000; a[i] = x; } }
+static void f_pareto(int *a, int n) { for (int i = 0; i < n; i++) { double v = 1000.0 / sqrt(next_unit()); a[i] = v > 2e9 ? 2000000000 : (int)v; } }
+static void f_top_heavy(int *a, int n) { for (int i = 0; i < n; i++) { double u = next_unit(); a[i] = (int)((1.0 - u * u * u) * 2e9); } }
+static void f_scattered_junk(int *a, int n) { static int v[200]; for (int i = 0; i < 200; i++) v[i] = (int)(next_u32() >> 1); for (int i = 0; i < n; i++) a[i] = next_u32() % 50 ? v[next_u32() % 200] : (int)(next_u32() >> 1); }
+
+// Set 4: twelve shapes, timed after the radix route was finished. Nothing was
+// tuned on them when they were added; changes made since then have been.
+static void g_uniform_24(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(next_u32() & 0xFFFFFF); }
+static void g_squared(int *a, int n) { for (int i = 0; i < n; i++) { double u = next_unit(); a[i] = (int)(u * u * 2e9); } }
+static void g_bell3(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)((next_unit() + next_unit() + next_unit()) / 3.0 * 2e9); }
+static void g_rotated(int *a, int n) { for (int i = 0; i < n; i++) a[i] = ((i + n / 3) % n) * 300; }
+static void g_block_shuffled(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i / 256) * 256 * 100 + (int)(next_u32() % 25600); }
+static void g_four_rising(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i % 4) * 500000000 + i * 20; }
+static void g_descending_runs(int *a, int n) { int base = 0; for (int i = 0; i < n; i++) { if (i % 1000 == 0) base = (int)(next_u32() % 2000000000); a[i] = base - (i % 1000) * 10; } }
+static void g_half_duplicates(int *a, int n) { static int v[1000]; for (int i = 0; i < 1000; i++) v[i] = (int)(next_u32() >> 1); for (int i = 0; i < n; i++) a[i] = (next_u32() & 1) ? v[next_u32() % 1000] : (int)(next_u32() >> 1); }
+static void g_signed_wide(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(next_u32() % 4000000001u) - 2000000000; }
+static void g_noisy_staircase(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i / 100) * 1000 + (int)(next_u32() % 50000); }
+static void g_bit_reversed(int *a, int n) { for (int i = 0; i < n; i++) { uint32_t x = (uint32_t)i, r = 0; for (int k = 0; k < 23; k++) { r = (r << 1) | (x & 1); x >>= 1; } a[i] = (int)r * 200; } }
+static void g_cauchy(int *a, int n) { for (int i = 0; i < n; i++) { double v = tan(PI * (next_unit() - 0.5)) * 1e6; a[i] = v > 2e9 ? 2000000000 : v < -2e9 ? -2000000000 : (int)v; } }
+
+// Set 5: twelve shapes, timed once after the route selection was reworked
+// around the measured bucket sizes. Nothing was tuned on them.
+static void s_plateaus(int *a, int n) { int v = 0; for (int i = 0; i < n; i++) { if (i % 500 == 0) v = (int)(next_u32() % 2000000) * 1000; a[i] = v; } }
+static void s_pairs_swapped(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i ^ 1) * 100; }
+static void s_triangle_waves(int *a, int n) { for (int i = 0; i < n; i++) { int p = i % 5000; a[i] = (p < 2500 ? p : 5000 - p) * 800000; } }
+static void s_two_bands(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (next_u32() & 1) ? (int)(next_u32() % 1000000) : 1999000000 + (int)(next_u32() % 1000000); }
+static void s_arcsine(int *a, int n) { for (int i = 0; i < n; i++) { double s = sin(PI * next_unit() / 2.0); a[i] = (int)(s * s * 2e9); } }
+static void s_up_then_down(int *a, int n) { for (int i = 0; i < n; i++) a[i] = i < n / 2 ? i * 100 : 2000000000 - (i - n / 2) * 100; }
+static void s_seven_rising(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i % 7) * 250000000 + i * 40; }
+static void s_every_20th_sorted(int *a, int n) { for (int i = 0; i < n; i++) a[i] = i % 20 == 0 ? i * 400 : (int)(next_u32() >> 1); }
+static void s_geometric(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(-log(next_unit()) * 1000.0); }
+static void s_half_few_half_random(int *a, int n) { static int v[128]; for (int i = 0; i < 128; i++) v[i] = (int)(next_u32() >> 1); for (int i = 0; i < n; i++) a[i] = i < n / 2 ? v[next_u32() % 128] : (int)(next_u32() >> 1); }
+static void s_hashed_counter(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(((uint32_t)i * 2654435761u) >> 1); }
+static void s_strided_permutation(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(((uint64_t)i * 7919u) % (uint64_t)n) * 400; }
+
+// Set 6: twelve shapes written before the dense-bulk split was implemented
+// and timed once after it was finished.
+static void x_descending_plateaus(int *a, int n) { for (int i = 0; i < n; i++) a[i] = ((n - i) / 100) * 1000; }
+static void x_sorted_and_random(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i & 1) ? (int)(next_u32() >> 1) : i * 200; }
+static void x_powers_of_two(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (1 << (next_u32() % 30)) + (int)(next_u32() % 4); }
+static void x_sorted_with_zeros(int *a, int n) { for (int i = 0; i < n; i++) a[i] = next_u32() % 100 == 0 ? 0 : i * 300 + 1; }
+static void x_riffle(int *a, int n) { for (int i = 0; i < n; i++) a[i] = ((i & 1) ? n / 2 + i / 2 : i / 2) * 100 + (int)(next_u32() % 300); }
+static void x_band_in_middle(int *a, int n) { for (int i = 0; i < n; i++) a[i] = next_u32() % 20 == 0 ? (int)(next_u32() >> 1) : 1000000000 + (int)(next_u32() % 10000); }
+static void x_weak_band(int *a, int n) { for (int i = 0; i < n; i++) a[i] = next_u32() % 5 < 2 ? (int)(next_u32() >> 1) : 500000000 + (int)(next_u32() % 2000); }
+static void x_squares_mod_prime(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(((uint64_t)i * (uint64_t)i) % 1000003u) * 1000; }
+static void x_blocks_of_16_reversed(int *a, int n) { for (int i = 0; i < n; i++) a[i] = ((i & ~15) + 15 - (i & 15)) * 50; }
+static void x_drifting_walk(int *a, int n) { int x = 0; for (int i = 0; i < n; i++) { x += (int)(next_u32() % 2001) - 1000; a[i] = 100000000 + i * 300 + x; } }
+static void x_ninety_nine_one_value(int *a, int n) { for (int i = 0; i < n; i++) a[i] = next_u32() % 100 ? 777777777 : (int)(next_u32() >> 1); }
+static void x_coarse_grid(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)((next_u32() & 0xFFFF) << 12) + (int)(next_u32() & 15); }
+
+// `seed` keeps each input's data the same whichever sets are selected.
+static const struct {
+    const char *set;
+    const char *name;
+    int seed;
+    void (*generate)(int *, int);
+} inputs[] = {
+    {"tuning", "uniform, range 1000", 0, in_range_1000},
+    {"tuning", "uniform, range 1e9", 1, in_range_1e9},
+    {"tuning", "nearly sorted", 2, in_nearly_sorted},
+    {"tuning", "100 distinct, wide", 3, in_100_distinct},
+    {"tuning", "exponential", 4, in_exponential},
+    {"tuning", "cluster + 1% outliers", 5, in_cluster},
+    {"set3", "V shape", 6, in_v_shape},
+    {"set3", "four sine waves", 7, in_four_waves},
+    {"set3", "forty sine waves", 8, in_forty_waves},
+    {"set3", "sorted, 25% random", 9, in_sorted_quarter_random},
+    {"set3", "descending, 5% random", 10, in_descending_5pct},
+    {"set3", "locally shuffled", 11, in_locally_shuffled},
+    {"set3", "two rising, interleaved", 12, in_two_rising},
+    {"set3", "uniform, 31 bits", 13, in_uniform_31bit},
+    {"set3", "triangular", 14, in_triangular},
+    {"set3", "three sorted runs", 15, in_three_runs},
+    {"set3", "10% sorted prefix", 16, in_sorted_prefix},
+    {"set3", "one third one value", 17, in_third_one_value},
+    {"set1", "two clusters", 0, h_two_clusters},
+    {"set1", "ten clusters", 1, h_ten_clusters},
+    {"set1", "half sorted, half random", 2, h_half_sorted},
+    {"set1", "sorted + 5% random tail", 3, h_sorted_tail},
+    {"set1", "reversed", 4, h_reversed},
+    {"set1", "sawtooth", 5, h_sawtooth},
+    {"set1", "shuffled sorted runs", 6, h_runs},
+    {"set1", "gaussian", 7, h_gaussian},
+    {"set1", "u^4 skew", 8, h_quadratic},
+    {"set1", "zipf-like 1/u", 9, h_zipf},
+    {"set1", "300 distinct", 10, h_300_distinct},
+    {"set1", "200 distinct + 2% junk", 11, h_late_distinct},
+    {"set1", "low 16 bits zero", 12, h_low_bits_zero},
+    {"set1", "uniform, range 10n", 13, h_range_10n},
+    {"set1", "jittered timestamps", 14, h_timestamps},
+    {"set1", "90% one value", 15, h_mostly_one},
+    {"set2", "three clusters 80/15/5", 0, f_three_clusters},
+    {"set2", "log-uniform", 1, f_log_uniform},
+    {"set2", "bimodal gaussian", 2, f_bimodal},
+    {"set2", "interleaved up/down", 3, f_interleaved},
+    {"set2", "organ pipe", 4, f_organ_pipe},
+    {"set2", "sorted blocks reversed", 5, f_blocks_reversed},
+    {"set2", "5000 distinct", 6, f_5000_distinct},
+    {"set2", "257 distinct", 7, f_257_distinct},
+    {"set2", "INT_MIN/MAX outliers", 8, f_extremes},
+    {"set2", "multiples of 1000", 9, f_stride_1000},
+    {"set2", "uniform, range 100n", 10, f_range_100n},
+    {"set2", "sorted, 10% random", 11, f_every_tenth},
+    {"set2", "random walk", 12, f_random_walk},
+    {"set2", "pareto tail", 13, f_pareto},
+    {"set2", "top-heavy 1-u^3", 14, f_top_heavy},
+    {"set2", "200 distinct+2% mixed", 15, f_scattered_junk},
+    {"set4", "uniform, 24 bits", 0, g_uniform_24},
+    {"set4", "squared uniform", 1, g_squared},
+    {"set4", "bell (3 uniforms)", 2, g_bell3},
+    {"set4", "rotated sorted", 3, g_rotated},
+    {"set4", "block shuffled", 4, g_block_shuffled},
+    {"set4", "four rising, interleaved", 5, g_four_rising},
+    {"set4", "descending runs", 6, g_descending_runs},
+    {"set4", "half duplicates", 7, g_half_duplicates},
+    {"set4", "signed, wide", 8, g_signed_wide},
+    {"set4", "noisy staircase", 9, g_noisy_staircase},
+    {"set4", "bit-reversed counter", 10, g_bit_reversed},
+    {"set4", "cauchy tails", 11, g_cauchy},
+    {"set5", "plateaus at random values", 0, s_plateaus},
+    {"set5", "neighbours swapped", 1, s_pairs_swapped},
+    {"set5", "triangle waves", 2, s_triangle_waves},
+    {"set5", "two far bands", 3, s_two_bands},
+    {"set5", "arcsine", 4, s_arcsine},
+    {"set5", "up, then down from top", 5, s_up_then_down},
+    {"set5", "seven rising, interleaved", 6, s_seven_rising},
+    {"set5", "every 20th sorted", 7, s_every_20th_sorted},
+    {"set5", "geometric", 8, s_geometric},
+    {"set5", "half few, half random", 9, s_half_few_half_random},
+    {"set5", "hashed counter", 10, s_hashed_counter},
+    {"set5", "strided permutation", 11, s_strided_permutation},
+    {"set6", "descending plateaus", 0, x_descending_plateaus},
+    {"set6", "sorted and random, mixed", 1, x_sorted_and_random},
+    {"set6", "powers of two", 2, x_powers_of_two},
+    {"set6", "sorted, 1% zeros", 3, x_sorted_with_zeros},
+    {"set6", "riffle of two halves", 4, x_riffle},
+    {"set6", "band in the middle", 5, x_band_in_middle},
+    {"set6", "weak band, 60%", 6, x_weak_band},
+    {"set6", "squares mod a prime", 7, x_squares_mod_prime},
+    {"set6", "blocks of 16 reversed", 8, x_blocks_of_16_reversed},
+    {"set6", "drifting walk", 9, x_drifting_walk},
+    {"set6", "99% one value", 10, x_ninety_nine_one_value},
+    {"set6", "coarse grid", 11, x_coarse_grid},
+};
+static const int INPUT_COUNT = (int)(sizeof(inputs) / sizeof(inputs[0]));
+
+// ---- Measurement -----------------------------------------------------------
+
+static double now_ms() {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static int failures = 0;
+
+// Best time of several rounds for each sort. The sorts take turns within a
+// round, so a busy spell on the machine affects all of them.
+static void measure(int input, int n, int rounds, double best[]) {
+    // A single sort of a small array is too short to time, so small arrays
+    // are sorted as several copies in a row and the time is divided.
+    const int copies = n < 100000 ? 200000 / n + 1 : 1;
+    std::vector<int> source(n), expected, work((size_t)n * copies);
+    rng_state = 88172645463325252ULL + (uint64_t)inputs[input].seed;
+    inputs[input].generate(source.data(), n);
+    expected = source;
+    std::sort(expected.begin(), expected.end());
+
+    for (int s = 0; s < SORT_COUNT; s++) best[s] = 1e300;
+    for (int round = 0; round < rounds; round++) {
+        for (int s = 0; s < SORT_COUNT; s++) {
+            for (int c = 0; c < copies; c++) memcpy(work.data() + (size_t)c * n, source.data(), (size_t)n * sizeof(int));
+            double start = now_ms();
+            for (int c = 0; c < copies; c++) sorts[s].sort(work.data() + (size_t)c * n, n);
+            double elapsed = (now_ms() - start) / copies;
+            if (elapsed < best[s]) best[s] = elapsed;
+            if (round == 0 && memcmp(work.data() + (size_t)(copies - 1) * n, expected.data(), (size_t)n * sizeof(int)) != 0) {
+                failures++;
+                printf("WRONG OUTPUT: %s on %s, size %d\n", sorts[s].name, inputs[input].name, n);
+            }
+        }
+    }
+}
+
+static void print_mean(const char *label, const double *log_sum, int count) {
+    printf("%-24s %8s", label, "");
+    for (int s = 1; s < SORT_COUNT; s++) printf(" %9.2fx", exp(log_sum[s] / count));
+    printf("\n");
+}
+
+static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6"};
+static const int SET_COUNT = (int)(sizeof(set_names) / sizeof(set_names[0]));
+
+static void run_size(int n, const bool *selected) {
+    int rounds = n >= 1000000 ? 9 : 31;
+    scratch.assign(n, 0);
+
+    printf("\nn = %d   (best of %d rounds; AHB in ms, then each sort's time / AHB's: above 1 means AHB is faster)\n", n, rounds);
+    printf("%-24s %8s", "input", sorts[0].name);
+    for (int s = 1; s < SORT_COUNT; s++) printf(" %10s", sorts[s].name);
+    printf("\n");
+
+    for (int set = 0; set < SET_COUNT; set++) {
+        if (!selected[set]) continue;
+        std::vector<double> log_sum(SORT_COUNT, 0.0);
+        int measured = 0;
+        for (int in = 0; in < INPUT_COUNT; in++) {
+            if (strcmp(inputs[in].set, set_names[set]) != 0) continue;
+            std::vector<double> best(SORT_COUNT);
+            measure(in, n, rounds, best.data());
+            printf("%-24s %8.4f", inputs[in].name, best[0]);
+            for (int s = 1; s < SORT_COUNT; s++) {
+                printf(" %9.2fx", best[s] / best[0]);
+                log_sum[s] += log(best[s] / best[0]);
+            }
+            printf("\n");
+            fflush(stdout);
+            measured++;
+        }
+        char label[32];
+        snprintf(label, sizeof(label), "  mean, %s", set_names[set]);
+        print_mean(label, log_sum.data(), measured);
+    }
+}
+
+int main(int argc, char **argv) {
+    static const int default_sizes[] = {100000, 1000000, 5000000};
+    bool selected[SET_COUNT] = {false};
+    bool any_set = false;
+    std::vector<int> sizes;
+    for (int a = 1; a < argc; a++) {
+        int set = -1;
+        if (strcmp(argv[a], "--set") == 0 && a + 1 < argc) {
+            a++;
+            for (int k = 0; k < SET_COUNT; k++) {
+                if (strcmp(argv[a], set_names[k]) == 0) set = k;
+            }
+            if (strcmp(argv[a], "all") == 0) {
+                for (int k = 0; k < SET_COUNT; k++) selected[k] = true;
+                any_set = true;
+                continue;
+            }
+        } else if (atoi(argv[a]) >= 1) {
+            sizes.push_back(atoi(argv[a]));
+            continue;
+        }
+        if (set < 0) {
+            fprintf(stderr, "usage: %s [--set tuning|set1|set2|set3|set4|set5|set6|all]... [size ...]\n", argv[0]);
+            return 2;
+        }
+        selected[set] = any_set = true;
+    }
+    if (!any_set) selected[0] = selected[1] = true;  // tuning and set3
+    if (sizes.empty()) sizes.assign(default_sizes, default_sizes + 3);
+    for (int n : sizes) run_size(n, selected);
+    if (failures) printf("\n%d outputs were WRONG\n", failures);
+    return failures ? 1 : 0;
+}
