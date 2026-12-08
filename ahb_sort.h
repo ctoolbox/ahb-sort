@@ -91,6 +91,7 @@ static inline void AHB_Sort(int *arr, int size) {
 #define AHB_COMPARE_FN AHB_CONCAT(ahb_compare_, AHB_SUFFIX)
 #define AHB_SPARSE_FN AHB_CONCAT(ahb_sparse_sort_, AHB_SUFFIX)
 #define AHB_RADIX_FN AHB_CONCAT(ahb_radix_sort_, AHB_SUFFIX)
+#define AHB_BULK_FN AHB_CONCAT(ahb_bulk_sort_, AHB_SUFFIX)
 
 /* Radix sort: at most three passes of at most 11 bits. Evenly spread data
  * goes that way only from 65536 elements; below that, one bucket per element
@@ -99,6 +100,7 @@ static inline void AHB_Sort(int *arr, int size) {
 #define AHB_RADIX_MAX_PASSES 3
 #define AHB_RADIX_SPREAD_MIN ((size_t)65536)
 #define AHB_LOCAL_ORDER 144
+#define AHB_BULK_MIN ((size_t)4096)
 #define AHB_LOOK_MIN ((size_t)16384)
 #define AHB_FEW_BUCKETS 512
 #define AHB_CROWDED 32
@@ -304,6 +306,69 @@ static int AHB_RADIX_FN(AHB_T *arr, size_t count, AHB_U min_u, unsigned bits) {
     return 1;
 }
 
+static inline void AHB_SORT_FN(AHB_T *arr, size_t count);
+
+/* Sort for arrays whose bulk sits in a narrow band of values, with the rest
+ * anywhere: [low, low + width] is the band, as offsets from min_u. One pass
+ * counts the elements inside the band and copies the others aside; the
+ * others are then sorted on their own and everything is written back in
+ * order. The counting uses four sets of counters in turn, so that a value
+ * that repeats does not make each update wait for the one before it.
+ *
+ * Returns 0, leaving the array untouched, if more than half the elements
+ * turn out to lie outside the band or the memory cannot be allocated. */
+static int AHB_BULK_FN(AHB_T *arr, size_t count, AHB_U min_u, AHB_U low, AHB_U width) {
+    const size_t slots = (size_t)width + 2; /* one per value, and one spare for outsiders */
+    const size_t outside_bytes = count * sizeof(AHB_T);
+    char *memory = (char *)malloc(outside_bytes + 4 * slots * sizeof(uint32_t));
+    if (!memory) return 0;
+    AHB_T *outside = (AHB_T *)memory;
+    uint32_t *c0 = (uint32_t *)(memory + outside_bytes), *c1 = c0 + slots, *c2 = c1 + slots, *c3 = c2 + slots;
+    memset(c0, 0, 4 * slots * sizeof(uint32_t));
+    const AHB_U base = min_u + low;
+    const size_t spare = (size_t)width + 1;
+    size_t kept = 0, i = 0;
+
+#define AHB_BULK_STEP(counters, value)                         \
+    do {                                                       \
+        const AHB_U offset = (AHB_U)(value) - base;            \
+        const int inside = offset <= width;                    \
+        counters[inside ? (size_t)offset : spare]++;           \
+        outside[kept] = (value);                               \
+        kept += (size_t)!inside;                               \
+    } while (0)
+
+    for (; i + 4 <= count; i += 4) {
+        AHB_BULK_STEP(c0, arr[i]);
+        AHB_BULK_STEP(c1, arr[i + 1]);
+        AHB_BULK_STEP(c2, arr[i + 2]);
+        AHB_BULK_STEP(c3, arr[i + 3]);
+    }
+    for (; i < count; i++) AHB_BULK_STEP(c0, arr[i]);
+#undef AHB_BULK_STEP
+
+    if (kept > count / 2) {
+        free(memory);
+        return 0;
+    }
+
+    /* Sort the outsiders; those below the band come first */
+    AHB_SORT_FN(outside, kept);
+    size_t below = 0;
+    while (below < kept && (AHB_U)outside[below] - min_u < low) below++;
+
+    AHB_T *out = arr;
+    memcpy(out, outside, below * sizeof(AHB_T));
+    out += below;
+    for (size_t v = 0; v <= (size_t)width; v++) {
+        AHB_T value = (AHB_T)(base + (AHB_U)v);
+        for (uint32_t c = c0[v] + c1[v] + c2[v] + c3[v]; c > 0; c--) *out++ = value;
+    }
+    memcpy(out, outside + below, (kept - below) * sizeof(AHB_T));
+    free(memory);
+    return 1;
+}
+
 /* Main sorting function */
 static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
     if (count <= 1) return;
@@ -400,6 +465,31 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
         spread = !repeats;
         for (i = 0; i < 8; i++) {
             if (bins[i] < 3) spread = 0;
+        }
+    }
+
+    /* A dense bulk with a wide rest: if 48 of the 64 samples fit in a band
+     * narrower than an eighth of the element count, and than a sixteenth of
+     * the whole range, count the band and sort only what falls outside it.
+     * This comes before the plain counting path, which would otherwise
+     * count over the whole range for the sake of a few stray values. The band is stretched over any further
+     * samples that still fit, and padded a little, since the sample's
+     * extremes fall short of the band's real edges. */
+    if (count >= AHB_BULK_MIN) {
+        const AHB_U limit = (AHB_U)(count / 8);
+        size_t first = 0;
+        for (i = 1; i + 47 < 64; i++) {
+            if ((AHB_U)sample[i + 47] - (AHB_U)sample[i] < (AHB_U)sample[first + 47] - (AHB_U)sample[first]) first = i;
+        }
+        size_t last = first + 47;
+        if ((AHB_U)sample[last] - (AHB_U)sample[first] < limit && (AHB_U)sample[last] - (AHB_U)sample[first] <= span / 16) {
+            while (first > 0 && (AHB_U)sample[last] - (AHB_U)sample[first - 1] < limit) first--;
+            while (last < 63 && (AHB_U)sample[last + 1] - (AHB_U)sample[first] < limit) last++;
+            AHB_U low = (AHB_U)sample[first] - min_u, high = (AHB_U)sample[last] - min_u;
+            const AHB_U pad = (high - low) / 8 + 1;
+            low = low > pad ? low - pad : 0;
+            high = span - high > pad ? high + pad : span;
+            if (AHB_BULK_FN(arr, count, min_u, low, high - low)) return;
         }
     }
 
@@ -793,11 +883,13 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count) {
 #undef AHB_RADIX_MAX_PASSES
 #undef AHB_RADIX_SPREAD_MIN
 #undef AHB_LOCAL_ORDER
+#undef AHB_BULK_MIN
 #undef AHB_LOOK_MIN
 #undef AHB_FEW_BUCKETS
 #undef AHB_CROWDED
 #undef AHB_SPARSE_FN
 #undef AHB_RADIX_FN
+#undef AHB_BULK_FN
 #undef AHB_COMPARE_FN
 #undef AHB_INSERTION_FN
 #undef AHB_SORT_FN

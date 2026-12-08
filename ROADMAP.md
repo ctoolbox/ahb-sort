@@ -20,10 +20,6 @@ Against a three-pass radix sort unless stated; below 1 means AHB Sort is slower.
 - [ ] **A hashed counter at 5M elements** (`i * 2654435761`): 0.50x, 24.7 ms
   against 12.3. Found by the fifth shape set and not looked into yet. At 1M
   and 100,000 elements it is within 15%.
-- [ ] **Data dominated by one small value.** "90% one value" is 0.5x to 0.6x
-  of pdqsort at every size and "Zipf-like" 0.4x at 100,000. Most elements
-  land in one or two buckets, so every counter update waits on the last.
-  Idea: split off the dense bulk first and count it (see section 3).
 - [ ] **Mixed arrays where the sample sees repeats.** "One third one value"
   is 0.63x at 1M and 100,000; "half few-distinct, half random" 0.7x to 0.8x
   at every size; "half duplicates" 0.85x at 100,000. Fixed only above 2^21
@@ -38,6 +34,13 @@ Against a three-pass radix sort unless stated; below 1 means AHB Sort is slower.
   At these sizes fewer than 512 buckets are crowded, so the exit to the
   radix route does not fire.
 - [ ] **"Random walk" at 1M**: 0.61x. Not looked into.
+- [ ] **Behind pdqsort at 10,000 elements:** "sorted + 5% random tail"
+  (0.47x) and "up, then down from the top" (0.68x). Small arrays have had
+  little attention so far.
+- [ ] **Found by the sixth shape set, not looked into:** "riffle of two
+  sorted halves" (0.84x at 5M), "drifting random walk" at 5M (0.85x), "weak
+  band, 60%" at 1M (0.87x), and "sorted and random, alternating" at 100,000
+  (0.50x).
 - [ ] **A few thousand distinct values** ("5000 distinct"): 0.76x of the
   previous version at 5M. A deliberate trade against arrays that are half
   duplicates, which look the same after counting.
@@ -48,6 +51,9 @@ Against a three-pass radix sort unless stated; below 1 means AHB Sort is slower.
 
 Fixed:
 
+- [x] Data dominated by one value or one narrow band ("cluster + 1%
+  outliers" 19.6 ms to 2.3 ms at 5M, "90% one value" 23.2 to 3.9, "Zipf-like"
+  18.6 to 2.6): the dense-bulk split.
 - [x] Bit-reversed counter: 31.9 ms to 11.9 ms at 5M.
 - [x] Descending runs of 1,000: 59.9 ms to 10.8 ms at 5M.
 - [x] Cauchy tails, half duplicates and one third one value at 5M: 1.6x to
@@ -58,15 +64,19 @@ Fixed:
 - [x] All five shape sets are in `experiments/baselines.cpp`, selected with
   `--set`; `make compare REF=<revision>` times an earlier header alongside.
 - [x] The randomized comparison against `qsort` is `make fuzz`.
-- [ ] Build the `baselines` and `fuzz` targets in CI.
+- [x] CI runs `make fuzz`, builds the baselines program and checks every
+  sort's output on all shape sets at 20,000 elements.
 - [ ] Bring `experiments/variant_bench.c` in line with the header: either add
   the radix route as an option or retire its "current" variant.
-- [ ] Give the baselines program a timer that repeats small arrays; below
-  about 30,000 elements a single sort is too short to time, and those sizes
-  were measured with a scratch program.
-- [ ] Write a sixth shape set before the next round of changes. The fifth has
-  now been looked at once and its slow cases are listed above, so fixing them
-  turns it into a tuning set.
+- [x] The baselines program sorts several copies of a small array in a row,
+  so sizes below 100,000 can be timed.
+- [ ] Write a seventh shape set before the next round of changes. The fifth
+  and sixth have each been looked at once and their slow cases are listed
+  above, so fixing those turns them into tuning sets.
+- [ ] Small arrays shift by 5% to 20% with unrelated code changes ("two
+  rising, interleaved" below 4,096 elements got 10% to 20% slower when the
+  dense-bulk function was merely added to the file). Find out whether it is
+  code layout, and whether it shows on another compiler.
 
 ## 3. Optimization ideas
 
@@ -102,10 +112,9 @@ Listed in the order they will be tried.
   counters) and, as loops chosen per pass, for the bucket route.
 - [ ] **The same for the counting and sparse paths**, where a repeated value
   still makes each update wait on the last.
-- [ ] **Split off a dense bulk.** When the sample shows most elements inside
-  a narrow range, partition into below, inside and above, count the inside
-  and sort the rest. Aimed at "cluster + 1% outliers" at 5M (19.6 ms, the
-  slowest of the six main inputs), "90% one value" and "Zipf-like".
+- [x] **Split off a dense bulk**: done, see "Fixed" in section 1.
+- [ ] **A weaker bulk.** The split needs 75% of the sample in the band; "weak
+  band, 60%" and "one third one value" fall short of that and stay slow.
 - [ ] **Timing on a second machine.** Every constant was tuned on one CPU.
   Time the sort on an x86 machine before deciding whether cache sizes need
   to be read at run time.
@@ -161,6 +170,7 @@ Targets set by the second review, for wide random data at 5M elements:
 - Radix and bucket passes that pick their loop from how often neighbours
   share a bucket; a check on the real bucket sizes after counting; reversal
   of descending input and descending buckets.
+- Dense-bulk split: count a narrow band and sort only what lies outside it.
 - Stronger baselines: `std::sort`, pdqsort, ska_sort and two radix sorts.
 
 ## Tried and not adopted

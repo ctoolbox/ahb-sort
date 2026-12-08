@@ -10,7 +10,7 @@
 // pdqsort.h and ska_sort.hpp are not part of this repository. `make baselines`
 // downloads them into experiments/third_party/.
 //
-// The inputs are the six shapes of the main benchmark plus five sets of other
+// The inputs are the six shapes of the main benchmark plus six sets of other
 // shapes. Each set was written to be an independent check and was then used
 // to tune or fix the sort, except where its comment says otherwise.
 //
@@ -18,7 +18,7 @@
 // header, linked in as ahb_previous(); see `make compare` in the Makefile.
 //
 // Usage: baselines [--set NAME]... [size ...]
-//        sets: tuning set1 set2 set3 set4 set5 all      default: tuning and set3
+//        sets: tuning set1 set2 set3 set4 set5 set6 all      default: tuning and set3
 //        default sizes: 100000 1000000 5000000
 
 #include <algorithm>
@@ -250,6 +250,21 @@ static void s_half_few_half_random(int *a, int n) { static int v[128]; for (int 
 static void s_hashed_counter(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(((uint32_t)i * 2654435761u) >> 1); }
 static void s_strided_permutation(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(((uint64_t)i * 7919u) % (uint64_t)n) * 400; }
 
+// Set 6: twelve shapes written before the dense-bulk split was implemented
+// and timed once after it was finished.
+static void x_descending_plateaus(int *a, int n) { for (int i = 0; i < n; i++) a[i] = ((n - i) / 100) * 1000; }
+static void x_sorted_and_random(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i & 1) ? (int)(next_u32() >> 1) : i * 200; }
+static void x_powers_of_two(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (1 << (next_u32() % 30)) + (int)(next_u32() % 4); }
+static void x_sorted_with_zeros(int *a, int n) { for (int i = 0; i < n; i++) a[i] = next_u32() % 100 == 0 ? 0 : i * 300 + 1; }
+static void x_riffle(int *a, int n) { for (int i = 0; i < n; i++) a[i] = ((i & 1) ? n / 2 + i / 2 : i / 2) * 100 + (int)(next_u32() % 300); }
+static void x_band_in_middle(int *a, int n) { for (int i = 0; i < n; i++) a[i] = next_u32() % 20 == 0 ? (int)(next_u32() >> 1) : 1000000000 + (int)(next_u32() % 10000); }
+static void x_weak_band(int *a, int n) { for (int i = 0; i < n; i++) a[i] = next_u32() % 5 < 2 ? (int)(next_u32() >> 1) : 500000000 + (int)(next_u32() % 2000); }
+static void x_squares_mod_prime(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(((uint64_t)i * (uint64_t)i) % 1000003u) * 1000; }
+static void x_blocks_of_16_reversed(int *a, int n) { for (int i = 0; i < n; i++) a[i] = ((i & ~15) + 15 - (i & 15)) * 50; }
+static void x_drifting_walk(int *a, int n) { int x = 0; for (int i = 0; i < n; i++) { x += (int)(next_u32() % 2001) - 1000; a[i] = 100000000 + i * 300 + x; } }
+static void x_ninety_nine_one_value(int *a, int n) { for (int i = 0; i < n; i++) a[i] = next_u32() % 100 ? 777777777 : (int)(next_u32() >> 1); }
+static void x_coarse_grid(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)((next_u32() & 0xFFFF) << 12) + (int)(next_u32() & 15); }
+
 // `seed` keeps each input's data the same whichever sets are selected.
 static const struct {
     const char *set;
@@ -331,6 +346,18 @@ static const struct {
     {"set5", "half few, half random", 9, s_half_few_half_random},
     {"set5", "hashed counter", 10, s_hashed_counter},
     {"set5", "strided permutation", 11, s_strided_permutation},
+    {"set6", "descending plateaus", 0, x_descending_plateaus},
+    {"set6", "sorted and random, mixed", 1, x_sorted_and_random},
+    {"set6", "powers of two", 2, x_powers_of_two},
+    {"set6", "sorted, 1% zeros", 3, x_sorted_with_zeros},
+    {"set6", "riffle of two halves", 4, x_riffle},
+    {"set6", "band in the middle", 5, x_band_in_middle},
+    {"set6", "weak band, 60%", 6, x_weak_band},
+    {"set6", "squares mod a prime", 7, x_squares_mod_prime},
+    {"set6", "blocks of 16 reversed", 8, x_blocks_of_16_reversed},
+    {"set6", "drifting walk", 9, x_drifting_walk},
+    {"set6", "99% one value", 10, x_ninety_nine_one_value},
+    {"set6", "coarse grid", 11, x_coarse_grid},
 };
 static const int INPUT_COUNT = (int)(sizeof(inputs) / sizeof(inputs[0]));
 
@@ -347,7 +374,10 @@ static int failures = 0;
 // Best time of several rounds for each sort. The sorts take turns within a
 // round, so a busy spell on the machine affects all of them.
 static void measure(int input, int n, int rounds, double best[]) {
-    std::vector<int> source(n), expected, work(n);
+    // A single sort of a small array is too short to time, so small arrays
+    // are sorted as several copies in a row and the time is divided.
+    const int copies = n < 100000 ? 200000 / n + 1 : 1;
+    std::vector<int> source(n), expected, work((size_t)n * copies);
     rng_state = 88172645463325252ULL + (uint64_t)inputs[input].seed;
     inputs[input].generate(source.data(), n);
     expected = source;
@@ -356,12 +386,12 @@ static void measure(int input, int n, int rounds, double best[]) {
     for (int s = 0; s < SORT_COUNT; s++) best[s] = 1e300;
     for (int round = 0; round < rounds; round++) {
         for (int s = 0; s < SORT_COUNT; s++) {
-            work = source;
+            for (int c = 0; c < copies; c++) memcpy(work.data() + (size_t)c * n, source.data(), (size_t)n * sizeof(int));
             double start = now_ms();
-            sorts[s].sort(work.data(), n);
-            double elapsed = now_ms() - start;
+            for (int c = 0; c < copies; c++) sorts[s].sort(work.data() + (size_t)c * n, n);
+            double elapsed = (now_ms() - start) / copies;
             if (elapsed < best[s]) best[s] = elapsed;
-            if (round == 0 && work != expected) {
+            if (round == 0 && memcmp(work.data() + (size_t)(copies - 1) * n, expected.data(), (size_t)n * sizeof(int)) != 0) {
                 failures++;
                 printf("WRONG OUTPUT: %s on %s, size %d\n", sorts[s].name, inputs[input].name, n);
             }
@@ -375,7 +405,7 @@ static void print_mean(const char *label, const double *log_sum, int count) {
     printf("\n");
 }
 
-static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5"};
+static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6"};
 static const int SET_COUNT = (int)(sizeof(set_names) / sizeof(set_names[0]));
 
 static void run_size(int n, const bool *selected) {
@@ -432,7 +462,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (set < 0) {
-            fprintf(stderr, "usage: %s [--set tuning|set1|set2|set3|set4|set5|all]... [size ...]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--set tuning|set1|set2|set3|set4|set5|set6|all]... [size ...]\n", argv[0]);
             return 2;
         }
         selected[set] = any_set = true;

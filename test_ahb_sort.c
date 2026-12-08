@@ -287,6 +287,30 @@ static void pat_bulk_and_outliers(uint64_t *out, size_t count, uint64_t top) {
     for (size_t i = 0; i < count; i++) out[i] = next_u64() % 100 == 0 ? next_u64() & 0x3FFFFFFF : next_u64() % 1000;
 }
 
+// 95% of the elements in a band of 200 values in the middle of a 30-bit
+// range, the rest anywhere in it: outsiders on both sides of the band
+static void pat_band_in_middle(uint64_t *out, size_t count, uint64_t top) {
+    (void)top;
+    for (size_t i = 0; i < count; i++) {
+        out[i] = next_u64() % 20 == 0 ? next_u64() & 0x3FFFFFFF : 0x20000000 + next_u64() % 200;
+    }
+}
+
+// Nine elements in ten have the same value
+static void pat_mostly_one_value(uint64_t *out, size_t count, uint64_t top) {
+    (void)top;
+    for (size_t i = 0; i < count; i++) out[i] = next_u64() % 10 ? 42 : next_u64() & 0x3FFFFFFF;
+}
+
+// Random 30-bit values, except at the 64 places the sort samples, which all
+// hold values from one narrow band: the sample promises a dense bulk that is
+// not there
+static void pat_band_only_in_sample(uint64_t *out, size_t count, uint64_t top) {
+    (void)top;
+    const size_t step = count / 64 ? count / 64 : 1;
+    for (size_t i = 0; i < count; i++) out[i] = i % step == 0 ? 0x20000000 + i % 100 : next_u64() & 0x3FFFFFFF;
+}
+
 // Rising over the first half and falling over the second
 static void pat_organ_pipe(uint64_t *out, size_t count, uint64_t top) {
     const uint64_t scale = top / (count + 1);
@@ -390,6 +414,9 @@ static const struct {
     {"interleaved up and down", pat_interleaved_up_down},
     {"three rising sequences", pat_three_rising},
     {"zigzag", pat_zigzag},
+    {"band in the middle", pat_band_in_middle},
+    {"mostly one value", pat_mostly_one_value},
+    {"band only in the sample", pat_band_only_in_sample},
     {"descending runs", pat_descending_runs},
     {"bit-reversed counter", pat_bit_reversed},
     {"heavy tails", pat_heavy_tails},
@@ -429,6 +456,9 @@ static const struct {
     {"interleaved up and down", pat_interleaved_up_down},
     {"three rising sequences", pat_three_rising},
     {"zigzag", pat_zigzag},
+    {"band in the middle", pat_band_in_middle},
+    {"mostly one value", pat_mostly_one_value},
+    {"band only in the sample", pat_band_only_in_sample},
     {"descending runs", pat_descending_runs},
     {"bit-reversed counter", pat_bit_reversed},
     {"heavy tails", pat_heavy_tails},
@@ -521,6 +551,7 @@ static const pattern allocation_patterns[] = {
     pat_powers_of_two,
     pat_thousand_distinct,
     pat_skewed_30_bits,
+    pat_band_in_middle,
 };
 
 // AHB_Sort(int *, int) is the original entry point; check it still works,
