@@ -10,7 +10,7 @@
 // pdqsort.h and ska_sort.hpp are not part of this repository. `make baselines`
 // downloads them into experiments/third_party/.
 //
-// The inputs are the six shapes of the main benchmark plus ten sets of other
+// The inputs are the six shapes of the main benchmark plus eleven sets of other
 // shapes. Each set was written to be an independent check and was then used
 // to tune or fix the sort, except where its comment says otherwise.
 //
@@ -18,7 +18,7 @@
 // header, linked in as ahb_previous(); see `make compare` in the Makefile.
 //
 // Usage: baselines [--check] [--set NAME]... [size ...]
-//        sets: tuning set1 set2 set3 set4 set5 set6 set7 set8 set9 set10 all      default: tuning and set3
+//        sets: tuning set1 set2 set3 set4 set5 set6 set7 set8 set9 set10 set11 all      default: tuning and set3
 //        default sizes: 100000 1000000 5000000
 
 #include <algorithm>
@@ -558,6 +558,61 @@ static void r_pagecold(int *a, int n) {
     }
 }
 
+// Set 11. Reserved before experimenting with consecutive duplicates.
+static void t_holds(int *a, int n) {
+    for (int i = 0; i < n;) {
+        int value = (int)next_u32();
+        int len = 17 + (int)(next_u32() % 601);
+        while (len-- && i < n) a[i++] = value;
+    }
+}
+static void t_thermostat(int *a, int n) {
+    int value = 0;
+    for (int i = 0; i < n; i++) {
+        if (next_u32() % 41 == 0) value = (int)(next_u32() % 81) - 40;
+        a[i] = value;
+    }
+}
+static void t_transitions(int *a, int n) {
+    for (int i = 0; i < n; i++)
+        a[i] = i % 127 == 0 || i > n - n / 9 ? (int)next_u32() : a[i - 1];
+}
+static void t_beacons(int *a, int n) {
+    for (int i = 0; i < n; i++)
+        a[i] = (int)((i % 43 ? next_u32() % 7 : next_u32()) * 65537u);
+}
+static void t_disks(int *a, int n) {
+    for (int i = 0; i < n; i++)
+        a[i] = (int)((uint32_t)(i / 71) * 2654435761u + (uint32_t)(i % 71));
+}
+static void t_reverse(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = (n - i) / 53;
+}
+static void t_caps(int *a, int n) {
+    for (int i = 0; i < n; i++)
+        a[i] = i < n / 3 ? i / 3 : INT_MAX - i / 5;
+}
+static void t_bimodal(int *a, int n) {
+    for (int i = 0; i < n; i++)
+        a[i] = (int)(next_u32() % 12001) + (i % 5 ? -700000000 : 700000000);
+}
+static void t_hot(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = next_u32() % 9 ? -1 : (int)(next_u32() % 2001);
+}
+static void t_cloned(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = i % 11 ? a[i - 1] : (int)next_u32();
+}
+static void t_stacks(int *a, int n) {
+    for (int i = 0; i < n; i++)
+        a[i] = (int)((uint32_t)(i % 23) * 90000001u + (uint32_t)(i / 512));
+}
+static void t_rotated(int *a, int n) {
+    for (int i = 0; i < n; i++) {
+        uint32_t v = next_u32();
+        a[i] = (int)((v >> 11) | ((v & 15u) << 28));
+    }
+}
+
 // `seed` keeps each input's data the same whichever sets are selected.
 static const struct {
     const char *set;
@@ -699,6 +754,18 @@ static const struct {
     {"set10", "shrinking span", 129, r_spans},
     {"set10", "37 routes", 130, r_routes},
     {"set10", "rare page tag", 131, r_pagecold},
+    {"set11", "variable holds", 140, t_holds},
+    {"set11", "thermostat", 141, t_thermostat},
+    {"set11", "noisy final segment", 142, t_transitions},
+    {"set11", "seven beacons", 143, t_beacons},
+    {"set11", "shuffled disk pages", 144, t_disks},
+    {"set11", "falling steps", 145, t_reverse},
+    {"set11", "unequal slopes", 146, t_caps},
+    {"set11", "two dense islands", 147, t_bimodal},
+    {"set11", "hot sentinel", 148, t_hot},
+    {"set11", "copies of eleven", 149, t_cloned},
+    {"set11", "23 stacks", 150, t_stacks},
+    {"set11", "rotated fields", 151, t_rotated},
 };
 static const int INPUT_COUNT = (int)(sizeof(inputs) / sizeof(inputs[0]));
 
@@ -747,7 +814,7 @@ static void print_mean(const char *label, const double *log_sum, int count) {
     printf("\n");
 }
 
-static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6", "set7", "set8", "set9", "set10"};
+static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6", "set7", "set8", "set9", "set10", "set11"};
 static const int SET_COUNT = (int)(sizeof(set_names) / sizeof(set_names[0]));
 
 static void run_size(int n, const bool *selected, bool check) {
@@ -842,7 +909,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (set < 0) {
-            fprintf(stderr, "usage: %s [--check] [--set tuning|set1|set2|set3|set4|set5|set6|set7|set8|set9|set10|all]... [size ...]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--check] [--set tuning|set1|set2|set3|set4|set5|set6|set7|set8|set9|set10|set11|all]... [size ...]\n", argv[0]);
             return 2;
         }
         selected[set] = any_set = true;
