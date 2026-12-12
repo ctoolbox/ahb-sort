@@ -156,7 +156,9 @@ static inline void AHB_Sort(int *arr, int size) {
 #define AHB_COUNT_FN AHB_CONCAT(ahb_count_range_, AHB_SUFFIX)
 #define AHB_INSERTION_FN AHB_CONCAT(ahb_insertion_sort_, AHB_SUFFIX)
 #define AHB_DISTANCE_FN AHB_CONCAT(ahb_distance_, AHB_SUFFIX)
+#define AHB_RUNS_FN AHB_CONCAT(ahb_sort_runs_, AHB_SUFFIX)
 #define AHB_COMPARE_FN AHB_CONCAT(ahb_compare_, AHB_SUFFIX)
+#define AHB_FIND_FN AHB_CONCAT(ahb_sparse_find_, AHB_SUFFIX)
 #define AHB_SLOT_FN AHB_CONCAT(ahb_sparse_slot_, AHB_SUFFIX)
 #define AHB_SPILL_FN AHB_CONCAT(ahb_sparse_spill_, AHB_SUFFIX)
 #define AHB_SPARSE_FN AHB_CONCAT(ahb_sparse_sort_, AHB_SUFFIX)
@@ -204,10 +206,48 @@ static inline void AHB_INSERTION_FN(AHB_T *arr, size_t count) {
     }
 }
 
-/* Comparator for the qsort fallback */
+/* Compare scalar keys or the first member of a run record. */
 static int AHB_COMPARE_FN(const void *a, const void *b) {
     AHB_T x = *(const AHB_T *)a, y = *(const AHB_T *)b;
     return (x > y) - (x < y);
+}
+
+/* A wide range can contain many distinct keys but few runs. Keep at most
+ * one record per 64 input keys. Until every run fits, arr stays intact
+ * so the caller can still try a different sort on failure. */
+static int AHB_RUNS_FN(AHB_T *arr, size_t count) {
+    typedef struct { AHB_T key; uint32_t length; } run;
+    enum { AHB_MIN_RUN = 64, AHB_PROBE_RUNS = 32 };
+    const size_t limit = count / AHB_MIN_RUN;
+    const size_t bytes = ahb_workspace_size(limit, sizeof(run), 0, 1);
+    run *runs = (run *)ahb_allocate(bytes);
+    if (!runs) return 0;
+    size_t i = 0, used = 0;
+    while (i < count && used < limit) {
+        size_t start = i;
+        AHB_T key = arr[i++];
+        while (i < count && arr[i] == key) i++;
+        runs[used].key = key;
+        runs[used].length = (uint32_t)(i - start);
+        used++;
+        /* Stop early when regularly spaced samples hid short runs. */
+        if (used == AHB_PROBE_RUNS && i < AHB_PROBE_RUNS * AHB_MIN_RUN) break;
+    }
+    if (i == count) {
+        AHB_EVENT(runs, count, used);
+        /* The first member is the key, so the scalar comparator applies. */
+        qsort(runs, used, sizeof(run), AHB_COMPARE_FN);
+        AHB_T *out = arr;
+        for (size_t j = 0; j < used; j++) {
+            AHB_T key = runs[j].key;
+            for (uint32_t left = runs[j].length; left; left--) *out++ = key;
+        }
+    } else {
+        AHB_EVENT(runs_rejected, count, i);
+    }
+    AHB_EVENT(release, bytes, 0);
+    free(runs);
+    return i == count;
 }
 
 static inline void AHB_SORT_FN(AHB_T *arr, size_t count);
@@ -218,6 +258,19 @@ static inline void AHB_SORT_FN(AHB_T *arr, size_t count);
 static inline size_t AHB_SLOT_FN(AHB_T value, const AHB_T *keys, const uint32_t *counts) {
     size_t slot = AHB_HASH(value);
     while (counts[slot] && keys[slot] != value) slot = (slot + 1) & (AHB_SLOTS - 1);
+    return slot;
+}
+
+/* Return the slot of an existing or newly inserted key. AHB_SLOTS
+ * signals that this key would exceed the distinct key limit. */
+static inline size_t AHB_FIND_FN(AHB_T value, AHB_T *keys, const uint32_t *counts,
+                                 AHB_T *distinct, size_t *used, size_t capacity) {
+    size_t slot = AHB_SLOT_FN(value, keys, counts);
+    if (!counts[slot]) {
+        if (*used == capacity) return AHB_SLOTS;
+        keys[slot] = value;
+        distinct[(*used)++] = value;
+    }
     return slot;
 }
 
@@ -265,7 +318,7 @@ static size_t AHB_SPILL_FN(AHB_T *arr, size_t count, size_t start,
 /* Sort a small set of distinct keys and expand their counts. On overflow
  * keep a long counted prefix, or try separating occasional unknown keys.
  * On failure leave arr untouched and report where the table filled. */
-static int AHB_SPARSE_FN(AHB_T *arr, size_t count, size_t *scanned) {
+static int AHB_SPARSE_FN(AHB_T *arr, size_t count, size_t *scanned, int group_runs) {
     /* Insertion sorting 512 distinct keys costs too much on small arrays. */
     const size_t capacity = count < 8192 ? 256 : count < 16384 ? count / 32 : 512;
     size_t keys_bytes = AHB_SLOTS * sizeof(AHB_T);
@@ -281,16 +334,25 @@ static int AHB_SPARSE_FN(AHB_T *arr, size_t count, size_t *scanned) {
     size_t distinct_count = 0;
     memset(counts, 0, AHB_SLOTS * sizeof(uint32_t));
 
+    /* Keep the ordinary hash loop free of per-key run checks. */
     size_t i;
-    for (i = 0; i < count; i++) {
-        AHB_T value = arr[i];
-        size_t slot = AHB_SLOT_FN(value, keys, counts);
-        if (!counts[slot]) {
-            if (distinct_count == capacity) break;
-            keys[slot] = value;
-            distinct[distinct_count++] = value;
+    if (group_runs) {
+        AHB_EVENT(sparse_runs, count, 0);
+        for (i = 0; i < count;) {
+            AHB_T value = arr[i];
+            size_t slot = AHB_FIND_FN(value, keys, counts, distinct, &distinct_count, capacity);
+            if (slot == AHB_SLOTS) break;
+            size_t start = i++;
+            while (i < count && arr[i] == value) i++;
+            counts[slot] += (uint32_t)(i - start);
         }
-        counts[slot]++;
+    } else {
+        for (i = 0; i < count; i++) {
+            AHB_T value = arr[i];
+            size_t slot = AHB_FIND_FN(value, keys, counts, distinct, &distinct_count, capacity);
+            if (slot == AHB_SLOTS) break;
+            counts[slot]++;
+        }
     }
 
     *scanned = i;
@@ -594,7 +656,7 @@ static int AHB_BULK_FN(AHB_T *arr, size_t count, AHB_U min_u, AHB_U low, AHB_U w
 /* Count either the actual range or an enclosing bucket. The caller
  * supplies a verified range, so no additional bounds check is needed. */
 static AHB_T *AHB_COUNT_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *cache,
-                           AHB_U min_u, size_t range, unsigned low_bits) {
+                           AHB_U min_u, size_t range, unsigned low_bits, int group_runs) {
     uint32_t *counts;
     if (cache) {
         counts = ahb_borrow(cache, range);
@@ -611,14 +673,39 @@ static AHB_T *AHB_COUNT_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters 
     }
     AHB_EVENT(counting, count, range);
     size_t i;
-    if (low_bits) {
-        AHB_EVENT(compressed, count, low_bits);
+    if (low_bits) AHB_EVENT(compressed, count, low_bits);
+    if (group_runs) {
+        AHB_EVENT(count_runs, count, range);
+        for (i = 0; i < count;) {
+            size_t start = i;
+            AHB_T key = arr[i++];
+            while (i < count && arr[i] == key) i++;
+            counts[((AHB_U)key - min_u) >> low_bits] += (uint32_t)(i - start);
+        }
+    } else if (low_bits) {
         for (i = 0; i < count; i++) counts[((AHB_U)arr[i] - min_u) >> low_bits]++;
     } else {
         for (i = 0; i < count; i++) counts[(AHB_U)arr[i] - min_u]++;
     }
     AHB_T *out = other ? other : arr;
-    for (size_t v = 0; v < range; v++) {
+    size_t v = 0;
+    /* With many short or empty bins the loop trip count is unpredictable.
+     * Store four keys while there is space, committing only the actual
+     * count. Later bins overwrite any excess, including for empty bins.
+     * The scalar loop handles the last zero to three positions. */
+    if (range >= count / 4) {
+        AHB_EVENT(write_four, count, range);
+        size_t written = 0;
+        for (; count - written >= 4; v++) {
+            AHB_T value = (AHB_T)(min_u + ((AHB_U)v << low_bits));
+            uint32_t c = counts[v];
+            out[written] = out[written + 1] = out[written + 2] = out[written + 3] = value;
+            for (uint32_t j = 4; j < c; j++) out[written + j] = value;
+            written += c;
+        }
+        out += written;
+    }
+    for (; v < range; v++) {
         AHB_T value = (AHB_T)(min_u + ((AHB_U)v << low_bits));
         for (uint32_t c = counts[v]; c > 0; c--) *out++ = value;
     }
@@ -655,9 +742,10 @@ static AHB_T *AHB_IMPL_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *
         return arr;
     }
 
-    /* A descending sequence only needs turning round */
-    if (arr[1] < arr[0]) {
-        size_t k = 2;
+    /* The first descent may follow a plateau. The nondecreasing prefix
+     * is constant exactly when its endpoints match. */
+    if (arr[prefix - 1] == arr[0]) {
+        size_t k = prefix + 1;
         while (k < count && arr[k] <= arr[k - 1]) k++;
         if (k == count) {
             AHB_EVENT(reverse, count, 0);
@@ -748,6 +836,7 @@ static AHB_T *AHB_IMPL_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *
      *            and 41. */
     AHB_T sample[64];
     int spread = 0, repeats = 0, ordered = 0;
+    unsigned equal = 0;
     if (count >= 1024) {
         unsigned bins[8] = {0};
         unsigned rising = 0, falling = 0, steps_up = 0, steps_down = 0, turns = 0;
@@ -768,6 +857,8 @@ static AHB_T *AHB_IMPL_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *
             if (d && direction && d != direction) turns++;
             if (d) direction = d;
         }
+        /* Each pair contributes once, plus once more for a tie. */
+        equal = steps_up + steps_down - 64;
         ordered = rising >= 48 || falling >= 48 || steps_up >= 48 || steps_down >= 48 || turns <= 7;
         AHB_INSERTION_FN(sample, 64);
         for (i = 1; i < 64; i++) {
@@ -826,14 +917,18 @@ static AHB_T *AHB_IMPL_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *
     const AHB_U count_span = span >> low_bits;
     if (count_span < (low_bits ? count : count_limit)) {
         size_t range = (size_t)count_span + 1;
-        AHB_T *result = AHB_COUNT_FN(arr, count, other, cache, min_u, range, low_bits);
+        AHB_T *result = AHB_COUNT_FN(arr, count, other, cache, min_u, range, low_bits, equal >= 48);
         if (result) return result;
         /* Allocation failed: carry on with the bucket pass below */
     }
 
+    /* Group updates at 48 matching pairs. Require stronger evidence
+     * before allocating records for a separate sort of whole runs. */
+    if (equal >= 60 && AHB_RUNS_FN(arr, count)) return arr;
+
     /* Wide range but repeated values in the sample: try the sparse sort */
     size_t sparse_scanned = 0;
-    if (repeats && AHB_SPARSE_FN(arr, count, &sparse_scanned)) return arr;
+    if (repeats && AHB_SPARSE_FN(arr, count, &sparse_scanned, equal >= 48)) return arr;
 
     /* Wide data with enough distinct keys is radix sorted unless elements arrive in
      * order, which makes the bucket route below two to three times faster
@@ -1274,7 +1369,7 @@ static AHB_T *AHB_IMPL_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *
                 if (width <= bucket_size && bucket_size >= 256 && bucket[0] != bucket[bucket_size - 1]) {
                     AHB_EVENT(known_range, bucket_size, width);
                     const AHB_U base = min_u + ((AHB_U)i << shift);
-                    result = AHB_COUNT_FN(bucket, bucket_size, arr + start, &children, base, (size_t)width, 0);
+                    result = AHB_COUNT_FN(bucket, bucket_size, arr + start, &children, base, (size_t)width, 0, 0);
                 }
                 if (!result) result = AHB_IMPL_FN(bucket, bucket_size, arr + start, &children);
                 AHB_EVENT(leave, bucket_size, sizeof(AHB_T));
@@ -1317,6 +1412,7 @@ static AHB_T *AHB_IMPL_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *
 #undef AHB_FEW_BUCKETS
 #undef AHB_CROWDED
 #undef AHB_SLOTS
+#undef AHB_FIND_FN
 #undef AHB_SLOT_FN
 #undef AHB_SPILL_FN
 #undef AHB_SPARSE_FN
@@ -1324,6 +1420,7 @@ static AHB_T *AHB_IMPL_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *
 #undef AHB_RADIX_FN
 #undef AHB_BULK_FN
 #undef AHB_DISTANCE_FN
+#undef AHB_RUNS_FN
 #undef AHB_COMPARE_FN
 #undef AHB_INSERTION_FN
 #undef AHB_COUNT_FN

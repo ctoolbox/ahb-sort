@@ -3,7 +3,7 @@ name: Native benchmarks
 on:
   workflow_dispatch:
   push:
-    branches: [codex/native-benchmarks, codex/bucket-workspace]
+    branches: [codex/native-benchmarks, codex/bucket-workspace, codex/repeated-keys]
     paths:
       - .github/workflows/benchmark.yml
       - ahb_sort.h
@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      REF: 77f7d5d5bc0fd2e3147688edbe630e1df570be3f
+      REF: 0053735bee2a1a76a42d92ede09827ea0024110e
     defaults:
       run:
         shell: bash
@@ -67,7 +67,7 @@ jobs:
               rows="::notice title=" n " signed keys::"
             }
             /^input / { header=$0 }
-            /^  mean, set4/ {
+            /^  mean, set5/ {
               print rows "%0A" $0
               rows="::notice title=" n " signed keys continued::" header
               next
@@ -77,6 +77,6 @@ jobs:
           ' comparisons.txt
       - name: Report route choices separately from timings
         run: |
-          make -s trace ARGS="--set set1 --set set2 --set set3 --set set4 --set set5 --set set6 --set set7 --set set8 100000 5000000" | tee trace.txt
+          make -s trace ARGS="--set set1 --set set2 --set set3 --set set4 --set set5 --set set6 --set set7 --set set8 --set set9 --set set10 10000 100000 5000000" | tee trace.txt
           printf "\n### Allocation counts and peak workspace in bytes\n\n" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/    /' trace.txt >> "$GITHUB_STEP_SUMMARY"

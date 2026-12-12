@@ -46,6 +46,8 @@ static void *hooked_calloc(size_t count, size_t size) {
 static struct {
     size_t depth, live, peak, max_depth;
     int crowded, fallback, failed, radix, bulk, buckets, compressed, diversity;
+    size_t runs, rejected_at;
+    int count_runs, sparse_runs, descending, write_four;
     size_t passes, partitions, sparse, sparse_tail, sparse_spill, spill_rejected;
     int merged, reversed, known_range, reused, stream_buckets, final_insertion;
 } trace;
@@ -70,6 +72,12 @@ static void observe(const char *event, size_t value, size_t detail) {
         if (value > detail) abort();
         trace.reused++;
     } else if (trace.depth == 1) {
+        if (!strcmp(event, "runs")) trace.runs = detail;
+        if (!strcmp(event, "runs_rejected")) trace.rejected_at = detail;
+        if (!strcmp(event, "count_runs")) trace.count_runs++;
+        if (!strcmp(event, "sparse_runs")) trace.sparse_runs++;
+        if (!strcmp(event, "reverse")) trace.descending++;
+        if (!strcmp(event, "write_four")) trace.write_four++;
         if (!strcmp(event, "sparse")) trace.sparse = detail;
         if (!strcmp(event, "sparse_tail")) trace.sparse_tail = detail;
         if (!strcmp(event, "sparse_spill")) trace.sparse_spill = detail;
@@ -632,6 +640,67 @@ static int check_legacy_entry_point(void) {
     return ok;
 }
 
+// Exercise exact and exceeded run limits, dense and sparse run counting,
+// and zero to three remaining output slots after the last four-key store.
+static int check_repeated(int *checks) {
+    enum { N = 8192 };
+    static uint64_t input[N], sorted[N];
+    int failures = 0;
+    for (size_t t = 0; t < sizeof(types) / sizeof(*types); t++) {
+        const uint64_t top = types[t].top, stride = (top / 131) | 1;
+        for (int shape = 0; shape < 10; shape++) {
+            for (size_t i = 0; i < N; i++) {
+                switch (shape) {
+                case 0: input[i] = top - i / 17; break;
+                case 1: case 2: input[i] = ((i / 64 * 37) % 127) * stride; break;
+                case 3: input[i] = ((i / 8 * 37) % 31) * stride; break;
+                case 4: input[i] = top - ((i / 8 * 37) % 101); break;
+                case 5: input[i] = top - (((i / 8 * 37) % 3079) << 16); break;
+                default:
+                    // Leave a gap before the last key and an exact tail.
+                    input[i] = top - 6000 + (i * 197 % 4001);
+                    break;
+                }
+            }
+            if (shape == 2) input[N - 1] = top;
+            if (shape >= 6) {
+                size_t last = shape == 6 ? 4 : (size_t)shape - 6;
+                for (size_t i = N - last; i < N; i++) input[i] = top;
+            }
+            memcpy(sorted, input, sizeof(input));
+            qsort(sorted, N, sizeof(*sorted), compare_u64);
+            long allocations = 0;
+            for (long fail = -1; fail < allocations; fail++) {
+                allocation_index = 0;
+                long before = injected_failures;
+                fail_first = fail_last = fail;
+                int ok = types[t].check(input, sorted, N);
+                fail_first = fail_last = -1;
+                if (fail == -1) {
+                    allocations = allocation_index;
+                    if (shape == 0) ok = ok && trace.descending && !allocations;
+                    if (shape == 1) ok = ok && trace.runs == N / 64 && allocations == 1;
+                    if (shape == 2) ok = ok && trace.rejected_at == N - 1 && !trace.runs;
+                    if (shape == 3) ok = ok && trace.rejected_at == 256 && trace.sparse_runs && trace.sparse == 31;
+                    if (shape == 4) ok = ok && trace.count_runs && !trace.compressed;
+                    if (shape == 5) ok = ok && trace.count_runs && trace.compressed && trace.write_four;
+                    if (shape >= 6) ok = ok && trace.write_four;
+                } else {
+                    ok = ok && injected_failures > before;
+                }
+                (*checks)++;
+                if (!ok) {
+                    failures++;
+                    printf("FAIL: %s repeated shape=%d fail=%ld runs=%zu rejected=%zu dense=%d sparse=%zu four=%d\n",
+                           types[t].name, shape, fail, trace.runs, trace.rejected_at,
+                           trace.count_runs, trace.sparse, trace.write_four);
+                }
+            }
+        }
+    }
+    return failures;
+}
+
 // Exercise sparse capacity, the half-array merge boundary and a sample
 // that admits both exactly enough exceptions and one too many.
 static int check_sparse(int *checks) {
@@ -846,6 +915,7 @@ static int check_routes(int *checks) {
 int main(void) {
     int failures = 0, checks = 0;
 
+    failures += check_repeated(&checks);
     failures += check_sparse(&checks);
     failures += check_bucket_workspace(&checks);
     failures += check_routes(&checks);
