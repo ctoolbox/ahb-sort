@@ -10,7 +10,7 @@
 // pdqsort.h and ska_sort.hpp are not part of this repository. `make baselines`
 // downloads them into experiments/third_party/.
 //
-// The inputs are the six shapes of the main benchmark plus eight sets of other
+// The inputs are the six shapes of the main benchmark plus nine sets of other
 // shapes. Each set was written to be an independent check and was then used
 // to tune or fix the sort, except where its comment says otherwise.
 //
@@ -18,7 +18,7 @@
 // header, linked in as ahb_previous(); see `make compare` in the Makefile.
 //
 // Usage: baselines [--check] [--set NAME]... [size ...]
-//        sets: tuning set1 set2 set3 set4 set5 set6 set7 set8 all      default: tuning and set3
+//        sets: tuning set1 set2 set3 set4 set5 set6 set7 set8 set9 all      default: tuning and set3
 //        default sizes: 100000 1000000 5000000
 
 #include <algorithm>
@@ -35,7 +35,7 @@
 #include "third_party/ska_sort.hpp"
 
 #ifdef AHB_REPORT
-static size_t depth, max_depth, live_bytes, peak_bytes, failures_to_allocate, fallbacks;
+static size_t depth, max_depth, allocations, live_bytes, peak_bytes, failures_to_allocate, fallbacks;
 
 static void report(const char *event, size_t value, size_t detail) {
     if (!strcmp(event, "enter")) {
@@ -43,6 +43,7 @@ static void report(const char *event, size_t value, size_t detail) {
     } else if (!strcmp(event, "leave")) {
         --depth;
     } else if (!strcmp(event, "allocate")) {
+        ++allocations;
         live_bytes += value;
         peak_bytes = std::max(peak_bytes, live_bytes);
     } else if (!strcmp(event, "release")) {
@@ -418,6 +419,75 @@ static void z_recent(int *a, int n) {
     }
 }
 
+// Set 9, reserved before the recursive workspace experiments.
+static void q_bands(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t band = next_u32() % 7;
+        a[i] = (int)(band * 700000001u + next_u32() % (1000u << band));
+    }
+}
+static void q_delays(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t mask = (1u << (next_u32() % 24)) - 1;
+        a[i] = (int)((uint32_t)i * 33 - (next_u32() & mask));
+    }
+}
+static void q_tickets(int *a, int n) {
+    for (int i = 0; i < n; ++i)
+        a[i] = (int)((uint32_t)(i / 51) * 65537u + next_u32() % 10000);
+}
+static void q_dual(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t x = next_u32();
+        a[i] = x % 5 ? (int)(x % 8191) : (int)(0xffffffffu - x % 65521);
+    }
+}
+static void q_tiers(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t x = next_u32();
+        a[i] = (int)((x & 0xfc000000u) | ((x & 31u) << 12) | ((x >> 5) & 127));
+    }
+}
+static void q_spikes(int *a, int n) {
+    for (int i = 0; i < n; ++i)
+        a[i] = i % 251 ? (int)((uint32_t)(n - i) * 71) : (int)next_u32();
+}
+static void q_partitioned(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t shard = (uint32_t)((uint64_t)i * 29 / n);
+        a[i] = (int)((shard << 27) | (next_u32() >> 5));
+    }
+}
+static void q_stairs(int *a, int n) {
+    for (int i = 0; i < n; ++i)
+        a[i] = (int)((uint32_t)(i % 997) * 4000001u + (uint32_t)(i / 997));
+}
+static void q_moving(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t x = next_u32() % 100;
+        a[i] = x < 42 ? (int)(next_u32() % 4096) : (int)((uint32_t)i * 377 + next_u32() % 31);
+    }
+}
+static void q_floors(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t x = next_u32();
+        a[i] = (int)(x & ((i & 1) ? 0xaaaaaaaau : 0x55555555u));
+    }
+}
+static void q_bursts(int *a, int n) {
+    for (int i = 0; i < n; ) {
+        int length = std::min(n - i, 33 + (int)(next_u32() % 1001));
+        uint32_t base = next_u32();
+        for (int j = 0; j < length; ++j) a[i++] = (int)(base + (uint32_t)j * j);
+    }
+}
+static void q_flips(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t x = (uint32_t)i * 151u;
+        a[i] = (int)(x ^ (1u << (next_u32() % 32)));
+    }
+}
+
 // `seed` keeps each input's data the same whichever sets are selected.
 static const struct {
     const char *set;
@@ -535,6 +605,18 @@ static const struct {
     {"set8", "squares", 89, z_squares},
     {"set8", "local reversals", 90, z_inversions},
     {"set8", "recent repeats", 91, z_recent},
+    {"set9", "seven unequal bands", 100, q_bands},
+    {"set9", "delayed arrivals", 101, q_delays},
+    {"set9", "ticket batches", 102, q_tickets},
+    {"set9", "asymmetric tails", 103, q_dual},
+    {"set9", "nested clusters", 104, q_tiers},
+    {"set9", "descending with spikes", 105, q_spikes},
+    {"set9", "ordered partitions", 106, q_partitioned},
+    {"set9", "997 staircases", 107, q_stairs},
+    {"set9", "moving and fixed bands", 108, q_moving},
+    {"set9", "alternating masks", 109, q_floors},
+    {"set9", "quadratic bursts", 110, q_bursts},
+    {"set9", "single bit flips", 111, q_flips},
 };
 static const int INPUT_COUNT = (int)(sizeof(inputs) / sizeof(inputs[0]));
 
@@ -583,7 +665,7 @@ static void print_mean(const char *label, const double *log_sum, int count) {
     printf("\n");
 }
 
-static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6", "set7", "set8"};
+static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6", "set7", "set8", "set9"};
 static const int SET_COUNT = (int)(sizeof(set_names) / sizeof(set_names[0]));
 
 static void run_size(int n, const bool *selected, bool check) {
@@ -596,11 +678,11 @@ static void run_size(int n, const bool *selected, bool check) {
             std::vector<int> data(n);
             rng_state = 88172645463325252ULL + (uint64_t)input.seed;
             input.generate(data.data(), n);
-            max_depth = peak_bytes = failures_to_allocate = fallbacks = 0;
+            max_depth = allocations = peak_bytes = failures_to_allocate = fallbacks = 0;
             printf("%-25s", input.name);
             AHB_Sort(data.data(), n);
-            printf(" depth=%zu peak=%zu failed=%zu fallbacks=%zu\n",
-                   max_depth, peak_bytes, failures_to_allocate, fallbacks);
+            printf(" depth=%zu allocs=%zu peak=%zu failed=%zu fallbacks=%zu\n",
+                   max_depth, allocations, peak_bytes, failures_to_allocate, fallbacks);
             if (depth || live_bytes || !std::is_sorted(data.begin(), data.end())) failures++;
         }
     }
@@ -677,7 +759,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (set < 0) {
-            fprintf(stderr, "usage: %s [--check] [--set tuning|set1|set2|set3|set4|set5|set6|set7|set8|all]... [size ...]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--check] [--set tuning|set1|set2|set3|set4|set5|set6|set7|set8|set9|all]... [size ...]\n", argv[0]);
             return 2;
         }
         selected[set] = any_set = true;
