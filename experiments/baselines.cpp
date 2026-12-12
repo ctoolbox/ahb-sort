@@ -10,7 +10,7 @@
 // pdqsort.h and ska_sort.hpp are not part of this repository. `make baselines`
 // downloads them into experiments/third_party/.
 //
-// The inputs are the six shapes of the main benchmark plus seven sets of other
+// The inputs are the six shapes of the main benchmark plus eight sets of other
 // shapes. Each set was written to be an independent check and was then used
 // to tune or fix the sort, except where its comment says otherwise.
 //
@@ -64,10 +64,11 @@ extern "C" {
 
 static std::vector<int> scratch;  // for the sorts that take a caller's buffer
 
-static void run_ahb(int *a, int n) { AHB_Sort(a, n); }
 #ifdef AHB_PREVIOUS
+extern "C" void ahb_current(int *, int);
 extern "C" void ahb_previous(int *, int);
-static void run_previous(int *a, int n) { ahb_previous(a, n); }
+#else
+static void ahb_current(int *a, int n) { AHB_Sort(a, n); }
 #endif
 static void run_std(int *a, int n) { std::sort(a, a + n); }
 static void run_pdq(int *a, int n) { pdqsort(a, a + n); }
@@ -142,14 +143,18 @@ static const struct {
     const char *name;
     void (*sort)(int *, int);
 } sorts[] = {
-    {"AHB", run_ahb},
+    {"AHB", ahb_current},
 #ifdef AHB_PREVIOUS
-    {"previous", run_previous},
+    {"previous", ahb_previous},
 #endif
     {"std::sort", run_std},     {"pdqsort", run_pdq},        {"ska_sort", run_ska},
     {"ska_copy", run_ska_copy}, {"radix256", run_radix_256}, {"radix2048", run_radix_2048},
 };
+#ifdef AHB_PAIRED
+static const int SORT_COUNT = 2;  // just the two C wrappers, still checked against std::sort
+#else
 static const int SORT_COUNT = (int)(sizeof(sorts) / sizeof(sorts[0]));
+#endif
 
 // ---- Inputs ----------------------------------------------------------------
 

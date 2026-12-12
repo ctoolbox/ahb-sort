@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      REF: 3a1e2091f09fa043d36f32701beff720930a4596
+      REF: 50f6fcd6c7b33220da7b6654ef2ecaee67d81bb7
     defaults:
       run:
         shell: bash
@@ -36,9 +36,9 @@ jobs:
           cpu=$(lscpu | awk -F ': +' '/^Model name:/ {print $2}')
           echo "::notice title=Runner::$cpu, GCC $(gcc -dumpfullversion)"
           echo "Comparing $GITHUB_SHA with $REF on $cpu using GCC $(gcc -dumpfullversion)." >> "$GITHUB_STEP_SUMMARY"
-      - name: Sweep digit widths and high-bit partitions
+      - name: Compare wide keys with the previous header
         run: |
-          make -s wide ARGS="--sweep --seeds 3 1048576 5000000" | tee wide.txt
+          make -s compare-wide ARGS="--seeds 3 1048576 5000000" | tee wide.txt
           printf "\n### Unsigned 64-bit keys (milliseconds)\n\n" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/    /' wide.txt >> "$GITHUB_STEP_SUMMARY"
           # Keep one notice per size so the public annotations include every size.
@@ -48,15 +48,15 @@ jobs:
               if (n != $1) {
                 if (n) print rows
                 n=$1
-                rows="::notice title=" n " wide keys::seed n bits shape AHB LSD8 LSD9 LSD10 LSD11 6+9 9+9 6+10 9+10 (ms)"
+                rows="::notice title=" n " wide keys::seed n bits shape AHB LSD MSD previous (ms)"
               }
               rows=rows "%0A" seed " " $0
             }
             END { if (n) print rows }
           ' wide.txt
-      - name: Compare 32-bit keys with the dense-bulk version and other sorts
+      - name: Compare 32-bit keys with the previous header
         run: |
-          make -s compare ARGS="--set set1 --set set3 --set set4 --set set5 --set set7 1000000" | tee comparisons.txt
+          make -s compare-pair ARGS="--set tuning --set set1 --set set2 --set set3 --set set4 --set set5 --set set6 --set set7 10000 100000 1000000 5000000" | tee comparisons.txt
           printf "\n### Signed 32-bit keys (ratios above 1 favour AHB)\n\n" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/    /' comparisons.txt >> "$GITHUB_STEP_SUMMARY"
           awk '
@@ -64,7 +64,7 @@ jobs:
               if (rows) print rows
               rows="::notice title=" $3 " signed keys::"
             }
-            /^input |mean,|hashed counter|low 16 bits zero|one third one value|half few, half random|half duplicates|jitter and swaps|mixed direction batches|tagged pages|rising, interleaved/ {
+            /^input |x$/ {
               rows=rows "%0A" $0
             }
             END { if (rows) print rows }

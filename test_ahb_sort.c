@@ -46,7 +46,8 @@ static void *hooked_calloc(size_t count, size_t size) {
 static struct {
     size_t depth, live, peak, max_depth;
     int crowded, fallback, failed, radix, bulk, buckets, compressed, diversity;
-    size_t passes;
+    size_t passes, partitions;
+    int merged, reversed;
 } trace;
 
 static void observe(const char *event, size_t value, size_t detail) {
@@ -72,6 +73,9 @@ static void observe(const char *event, size_t value, size_t detail) {
             trace.radix++;
             trace.passes = detail;
         }
+        if (!strcmp(event, "partition")) trace.partitions = detail;
+        if (!strcmp(event, "merge_tail")) trace.merged++;
+        if (!strcmp(event, "reverse_tail")) trace.reversed++;
         if (!strcmp(event, "bulk")) trace.bulk++;
         if (!strcmp(event, "buckets")) trace.buckets++;
         if (!strcmp(event, "compressed")) trace.compressed++;
@@ -620,12 +624,12 @@ static int check_legacy_entry_point(void) {
 // Exercise the actual dispatch thresholds, including the first failed
 // allocation. Independent generator state keeps other pattern seeds stable.
 static int check_routes(int *checks) {
-    const size_t capacity = (1u << 20) + 1;
+    const size_t capacity = AHB_SMALL_DIGITS ? (1u << 22) : (1u << 20) + 1;
     uint64_t *a = malloc(capacity * sizeof(*a)), *sorted = malloc(capacity * sizeof(*sorted));
     if (!a || !sorted) exit(2);
     int failures = 0;
     const uint64_t saved = rng_state;
-    enum { HASHED, MIXED, TAGGED, STRAY, WIDE };
+    enum { HASHED, MIXED, TAGGED, STRAY, WIDE, PARTITION, TAIL, PEAK, BATCH, BANDS, UNEVEN, FULL };
     static const struct {
         int kind;
         unsigned bits;
@@ -634,22 +638,39 @@ static int check_routes(int *checks) {
         {HASHED, 31, 100000, 3}, {MIXED, 31, 100000, 3},
         {TAGGED, 0, 100001, 0}, {STRAY, 0, 100001, 0},
         {WIDE, 34, 65535, 0}, {WIDE, 34, 65536, 4}, {WIDE, 44, 65537, 4},
-        {WIDE, 45, 1048575, 0}, {WIDE, 45, 1048576, 5}, {WIDE, 55, 1048577, 5},
-        {WIDE, 56, 1048576, 6}, {WIDE, 64, 1048577, 6},
+        {WIDE, 45, 1048575, 0}, {WIDE, 45, 1048576, 5}, {WIDE, 55, 1048577, AHB_SMALL_DIGITS ? 6 : 5},
+        {WIDE, 56, 1048576, 6}, {WIDE, 64, 1048577, AHB_SMALL_DIGITS ? 7 : 6},
+        {TAIL, 0, 1024, 0}, {TAIL, 0, 65535, 0}, {PEAK, 0, 10001, 0},
+        {BATCH, 0, 100000, 3}, {BANDS, 0, 100000, 3}, {UNEVEN, 0, 100000, 2},
+        {FULL, 32, 1000000, AHB_SMALL_DIGITS ? 4 : 3},
+#if AHB_SMALL_DIGITS
+        {PARTITION, 64, 1u << 22, 7},
+#endif
     };
     for (size_t c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
         const size_t n = cases[c].n;
         const int kind = cases[c].kind;
         for (size_t t = 0; t < sizeof(types) / sizeof(*types); t++) {
-            if (kind == WIDE && types[t].top == UINT32_MAX) continue;
+            if ((kind == WIDE || kind == PARTITION) && types[t].top == UINT32_MAX) continue;
             const unsigned shift = types[t].top == UINT32_MAX ? 16 : 48;
             rng_state = 88172645463325252ULL + c;
             for (size_t i = 0; i < n; i++) {
                 if (kind == HASHED) a[i] = ((uint32_t)i * 2654435761u) >> 1;
                 else if (kind == MIXED) a[i] = next_u64() % 3 ? next_u64() >> 33 : 42;
-                else if (kind == WIDE) a[i] = next_u64() >> (64 - cases[c].bits);
+                else if (kind == WIDE || kind == FULL) a[i] = next_u64() >> (64 - cases[c].bits);
+                else if (kind == PARTITION) {
+                    // Empty high buckets and a constant middle digit change copy parity.
+                    a[i] = next_u64() & ~(UINT64_C(1) << 57);
+                    if (a[i] >> 63) a[i] &= ~(UINT64_C(1023) << 20);
+                } else if (kind == TAIL) a[i] = i < n - n / 8 ? i + n : next_u64() % (n * 2);
+                else if (kind == PEAK) a[i] = i < n / 2 ? i : 3 * n - i;
+                else if (kind == BATCH) a[i] = (i % 1000) * 1000000 + next_u64() % 1000;
+                else if (kind == BANDS) a[i] = (i % 2) * 1000000000 + next_u64() % 1500000;
+                else if (kind == UNEVEN) a[i] = next_u64() % 100000;
                 else a[i] = ((next_u64() & 65535) << shift) | 123;
             }
+            if (kind == TAIL) a[n - n / 8] = 0;
+            if (kind == UNEVEN) a[1] = 170000;
             if (kind == STRAY) a[7] ^= 1; // not at a sample position
             if (kind == WIDE) {
                 a[1] = 0;
@@ -663,7 +684,10 @@ static int check_routes(int *checks) {
                 fail_last = fail ? LONG_MAX : -1;
                 int ok = types[t].check(a, sorted, n);
                 fail_first = fail_last = -1;
-                if (fail) ok = ok && trace.failed && trace.fallback;
+                if (kind == PEAK) ok = ok && trace.reversed && !allocation_index;
+                else if (fail) ok = ok && trace.failed && trace.fallback;
+                else if (kind == TAIL) ok = ok && trace.merged;
+                else if (kind == PARTITION) ok = ok && trace.partitions == 512 && trace.passes == cases[c].passes && allocation_index == 1;
                 else if (kind == TAGGED) ok = ok && trace.compressed;
                 else if (kind == STRAY) ok = ok && !trace.compressed;
                 else if (!cases[c].passes) ok = ok && trace.buckets;

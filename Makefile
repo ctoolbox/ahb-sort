@@ -142,16 +142,21 @@ previous-header:
 	@mkdir -p $(PREVIOUS_DIR)
 	git show $(REF):ahb_sort.h > $(PREVIOUS_DIR)/ahb_sort.h
 
-compare-wide: previous-header
-	printf '#include "ahb_sort.h"\nvoid ahb_previous64(uint64_t *a, size_t n) { ahb_sort_u64(a, n); }\n' > $(PREVIOUS_DIR)/wide.c
-	$(CC) $(CFLAGS) -c $(PREVIOUS_DIR)/wide.c -o $(PREVIOUS_DIR)/wide.o
-	$(CXX) $(CFLAGS) -std=c++17 -DAHB_PREVIOUS experiments/wide.cpp $(PREVIOUS_DIR)/wide.o -o $(RELEASE_DIR)/wide_compare
+# Compile the two headers in identical C translation units so compiler
+# language and inlining into the C++ driver do not bias the comparison.
+COMPARE_OBJECTS = $(PREVIOUS_DIR)/old.o $(PREVIOUS_DIR)/new.o
+compare-objects: previous-header
+	printf '#include <ahb_sort.h>\nvoid SORT32(int *a, int n) { AHB_Sort(a, n); }\nvoid SORT64(uint64_t *a, size_t n) { ahb_sort_u64(a, n); }\n' > $(PREVIOUS_DIR)/wrapper.c
+	$(CC) $(CFLAGS) -I$(PREVIOUS_DIR) -DSORT32=ahb_previous -DSORT64=ahb_previous64 -c $(PREVIOUS_DIR)/wrapper.c -o $(PREVIOUS_DIR)/old.o
+	$(CC) $(CFLAGS) -I. -DSORT32=ahb_current -DSORT64=ahb_current64 -c $(PREVIOUS_DIR)/wrapper.c -o $(PREVIOUS_DIR)/new.o
+
+compare-wide: compare-objects
+	$(CXX) $(CFLAGS) -std=c++17 -DAHB_PREVIOUS experiments/wide.cpp $(COMPARE_OBJECTS) -o $(RELEASE_DIR)/wide_compare
 	./$(RELEASE_DIR)/wide_compare $(ARGS)
 
-compare: verify-headers previous-header
-	printf '#include "ahb_sort.h"\nvoid ahb_previous(int *a, int n) { AHB_Sort(a, n); }\n' > $(PREVIOUS_DIR)/previous.c
-	$(CC) $(CFLAGS) -c $(PREVIOUS_DIR)/previous.c -o $(PREVIOUS_DIR)/previous.o
-	$(CXX) $(BASELINES_CXXFLAGS) -DAHB_PREVIOUS experiments/baselines.cpp $(PREVIOUS_DIR)/previous.o -o $(COMPARE_TARGET)
+compare-pair: COMPARE_FLAGS = -DAHB_PAIRED
+compare compare-pair: verify-headers compare-objects
+	$(CXX) $(BASELINES_CXXFLAGS) -DAHB_PREVIOUS $(COMPARE_FLAGS) experiments/baselines.cpp $(COMPARE_OBJECTS) -o $(COMPARE_TARGET)
 	./$(COMPARE_TARGET) $(ARGS)
 
 # Run debug version
@@ -162,4 +167,4 @@ run_debug: debug
 run: release
 	./$(RELEASE_TARGET)
 
-.PHONY: all debug release clean benchmark test variants wide fuzz trace verify-headers check-baselines baselines previous-header compare-wide compare run_debug run
+.PHONY: all debug release clean benchmark test variants wide fuzz trace verify-headers check-baselines baselines previous-header compare-objects compare-wide compare-pair compare run_debug run

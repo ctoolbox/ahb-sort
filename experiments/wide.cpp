@@ -16,6 +16,7 @@ using Sort = void (*)(Key *, size_t);
 using Clock = std::chrono::steady_clock;
 
 #ifdef AHB_PREVIOUS
+extern "C" void ahb_current64(Key *, size_t);
 extern "C" void ahb_previous64(Key *, size_t);
 #endif
 
@@ -215,9 +216,10 @@ int main(int argc, char **argv) {
     for (int i = first; i < argc; ++i) sizes.push_back(positive(argv[i]));
     if (sizes.empty()) sizes.push_back(1000000);
     const Sort sorts[] = {
-        ahb_sort_u64, wide_lsd, msd,
 #ifdef AHB_PREVIOUS
-        ahb_previous64,
+        ahb_current64, wide_lsd, msd, ahb_previous64,
+#else
+        ahb_sort_u64, wide_lsd, msd,
 #endif
     };
     const Sort variants[] = {

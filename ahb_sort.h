@@ -66,6 +66,14 @@ static inline char *ahb_allocate(size_t bytes) {
     return p;
 }
 
+#ifndef AHB_SMALL_DIGITS
+#if defined(__x86_64__) || defined(_M_X64)
+#define AHB_SMALL_DIGITS 1
+#else
+#define AHB_SMALL_DIGITS 0
+#endif
+#endif
+
 #define AHB_SORT_TEMPLATE_PASS
 #define AHB_CONCAT_(a, b) a##b
 #define AHB_CONCAT(a, b) AHB_CONCAT_(a, b)
@@ -119,10 +127,11 @@ static inline void AHB_Sort(int *arr, int size) {
 #define AHB_INSERTION_FN AHB_CONCAT(ahb_insertion_sort_, AHB_SUFFIX)
 #define AHB_COMPARE_FN AHB_CONCAT(ahb_compare_, AHB_SUFFIX)
 #define AHB_SPARSE_FN AHB_CONCAT(ahb_sparse_sort_, AHB_SUFFIX)
+#define AHB_DIGITS_FN AHB_CONCAT(ahb_sort_digits_, AHB_SUFFIX)
 #define AHB_RADIX_FN AHB_CONCAT(ahb_radix_sort_, AHB_SUFFIX)
 #define AHB_BULK_FN AHB_CONCAT(ahb_bulk_sort_, AHB_SUFFIX)
 
-/* Radix sort: at most six passes of at most 11 bits. Evenly spread data
+/* Radix sort: at most seven passes of at most 11 bits. Evenly spread data
  * goes that way only from 65536 elements; below that, one bucket per element
  * and a final insertion pass are faster. */
 #define AHB_RADIX_DIGIT 11
@@ -216,11 +225,9 @@ static int AHB_SPARSE_FN(AHB_T *arr, size_t count, size_t *scanned) {
     return sorted;
 }
 
-/* LSD radix sort for wide data: sorts on (value - min_u), which fits in
- * `bits` bits, in passes of equal width of at most AHB_RADIX_DIGIT bits. All
- * the digit counts are gathered in one pass over the data, and a pass in
- * which every element has the same digit is skipped. Returns 0 without
- * touching the array if the scratch space cannot be allocated.
+/* Sort the low digits of the offsets, alternating two disjoint buffers.
+ * The caller chooses which buffer must hold the result. Skipped constant
+ * digits can change the parity, so decide whether to copy at the end.
  *
  * A counter that is read straight after it was written has to wait for that
  * write, so runs of elements with the same digit slow a plain radix sort to
@@ -229,26 +236,19 @@ static int AHB_SPARSE_FN(AHB_T *arr, size_t count, size_t *scanned) {
  * and a pass whose neighbours
  * often share a digit is written from both ends of the array at once, the
  * front half filling each bucket upwards and the back half downwards. */
-static int AHB_RADIX_FN(AHB_T *arr, size_t count, AHB_U min_u, unsigned bits) {
-    const unsigned passes = (bits + AHB_RADIX_DIGIT - 1) / AHB_RADIX_DIGIT;
-    const unsigned digit = (bits + passes - 1) / passes;
+static void AHB_DIGITS_FN(AHB_T *arr, AHB_T *target, AHB_T *out, size_t count,
+                          AHB_U min_u, unsigned passes, unsigned digit, uint32_t *counts) {
+    AHB_T *source = arr;
     const size_t table = (size_t)1 << digit;
     const AHB_U mask = (AHB_U)(table - 1);
     const unsigned lanes = passes > 3 ? 1 : 2;
-    const size_t table_bytes = (lanes * passes + 1) * table * sizeof(uint32_t);
-    const size_t bytes = ahb_workspace_size(count, sizeof(AHB_T), table_bytes, 1);
-    char *memory = ahb_allocate(bytes);
-    if (!memory) return 0;
-    AHB_EVENT(radix, count, passes);
-    AHB_T *source = arr, *target = (AHB_T *)memory;
-    uint32_t *counts = (uint32_t *)(memory + count * sizeof(AHB_T));
     uint32_t *lane = counts + passes * table;
     uint32_t *ends = counts + lanes * passes * table;
-    memset(counts, 0, table_bytes);
+    memset(counts, 0, (lanes * passes + 1) * table * sizeof(*counts));
     size_t i;
     unsigned p;
-    if (sizeof(AHB_U) > 4 && passes > 3) {
-        /* Four to six passes. A single histogram keeps the working set
+    if (passes > 3) {
+        /* Four to seven passes. A single histogram keeps the working set
          * small for these wide, scattered keys. Use a constant loop bound
          * in each case so compilers can unroll the digit extraction. */
 #define AHB_COUNT_WIDE(n)                                            \
@@ -263,8 +263,10 @@ static int AHB_RADIX_FN(AHB_T *arr, size_t count, AHB_U min_u, unsigned bits) {
             AHB_COUNT_WIDE(4)
         } else if (passes == 5) {
             AHB_COUNT_WIDE(5)
-        } else {
+        } else if (passes == 6) {
             AHB_COUNT_WIDE(6)
+        } else {
+            AHB_COUNT_WIDE(7)
         }
 #undef AHB_COUNT_WIDE
     } else if (passes == 3) {
@@ -360,7 +362,61 @@ static int AHB_RADIX_FN(AHB_T *arr, size_t count, AHB_U min_u, unsigned bits) {
         source = target;
         target = swap;
     }
-    if (source != arr) memcpy(arr, source, count * sizeof(AHB_T));
+    if (source != out) memcpy(out, source, count * sizeof(AHB_T));
+}
+
+/* On x86-64, large 11-bit scatters were slower than an extra pass with
+ * smaller tables. For large wide arrays, partition on the high nine bits
+ * first to keep subsequent passes local. Each bucket reuses the same
+ * histogram and its original slice of arr. No allocation inside the loop. */
+static int AHB_RADIX_FN(AHB_T *arr, size_t count, AHB_U min_u, unsigned bits) {
+    unsigned passes = (bits + AHB_RADIX_DIGIT - 1) / AHB_RADIX_DIGIT;
+    unsigned digit = (bits + passes - 1) / passes;
+    unsigned high = 0;
+    if (AHB_SMALL_DIGITS && count >= 1000000 && digit == 11 && bits >= 31) {
+        if (bits <= 32) {
+            digit = 8;
+        } else {
+            if (bits > AHB_RADIX_SHORT_BITS && count >= ((size_t)1 << 22)) high = 9;
+            digit = 10;
+        }
+        passes = (bits - high + digit - 1) / digit;
+    }
+    const size_t partitions = high ? (size_t)1 << high : 0;
+    const size_t lanes = passes > 3 ? 1 : 2;
+    const size_t slots = partitions + ((lanes * passes + 1) << digit);
+    const size_t bytes = ahb_workspace_size(count, sizeof(AHB_T), slots, sizeof(uint32_t));
+    char *memory = ahb_allocate(bytes);
+    if (!memory) return 0;
+    AHB_EVENT(radix, count, passes + (high != 0));
+    AHB_T *scratch = (AHB_T *)memory;
+    uint32_t *counts = (uint32_t *)(memory + count * sizeof(AHB_T));
+    if (high) {
+        AHB_EVENT(partition, count, partitions);
+        const unsigned shift = bits - high;
+        uint32_t *ends = counts;
+        counts += partitions;
+        memset(ends, 0, partitions * sizeof(*ends));
+        for (size_t i = 0; i < count; i++) ends[AHB_BUCKET_OF(arr[i])]++;
+        uint32_t sum = 0;
+        for (size_t b = 0; b < partitions; b++) {
+            uint32_t n = ends[b];
+            ends[b] = sum;
+            sum += n;
+        }
+        for (size_t i = 0; i < count; i++) scratch[ends[AHB_BUCKET_OF(arr[i])]++] = arr[i];
+        size_t start = 0;
+        for (size_t b = 0; b < partitions; b++) {
+            size_t stop = ends[b];
+            if (stop > start) {
+                AHB_DIGITS_FN(scratch + start, arr + start, arr + start, stop - start,
+                              min_u, passes, digit, counts);
+            }
+            start = stop;
+        }
+    } else {
+        AHB_DIGITS_FN(arr, scratch, arr, count, min_u, passes, digit, counts);
+    }
     AHB_EVENT(release, bytes, 0);
     free(memory);
     return 1;
@@ -456,14 +512,9 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
     }
 
     /* Early exit for sorted sequences */
-    int is_sorted = 1;
-    for (size_t i = 1; i < count; i++) {
-        if (arr[i] < arr[i - 1]) {
-            is_sorted = 0;
-            break;
-        }
-    }
-    if (is_sorted) {
+    size_t prefix = 1;
+    while (prefix < count && arr[prefix] >= arr[prefix - 1]) prefix++;
+    if (prefix == count) {
         AHB_EVENT(sorted, count, 0);
         return;
     }
@@ -488,6 +539,47 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
         AHB_EVENT(fallback, count, 0);
         qsort(arr, count, sizeof(AHB_T), AHB_COMPARE_FN);
         return;
+    }
+
+    /* A long ascending run followed by a descending one. Include the
+     * peak in the reversal and check that the two ranges do not overlap. */
+    if (count >= 1024 && prefix >= count / 4) {
+        if (arr[prefix - 2] <= arr[count - 1]) {
+            size_t k = prefix + 1;
+            while (k < count && arr[k] <= arr[k - 1]) k++;
+            if (k == count) {
+                AHB_EVENT(reverse_tail, count, prefix - 1);
+                for (size_t a = prefix - 1, b = count - 1; a < b; a++, b--) {
+                    AHB_T swap = arr[a];
+                    arr[a] = arr[b];
+                    arr[b] = swap;
+                }
+                return;
+            }
+        }
+
+        /* Copy just a short unsorted tail. Merge from the back so the
+         * prefix stays readable, even when every tail key precedes it. */
+        const size_t tail = count - prefix;
+        if (count < AHB_RADIX_SPREAD_MIN && tail <= count / 8) {
+            const size_t bytes = ahb_workspace_size(tail, sizeof(AHB_T), 0, 1);
+            AHB_T *copy = (AHB_T *)ahb_allocate(bytes);
+            if (copy) {
+                AHB_EVENT(merge_tail, count, tail);
+                memcpy(copy, arr + prefix, bytes);
+                AHB_SORT_FN(copy, tail);
+                size_t left = prefix, right = tail;
+                while (right && left) {
+                    const size_t out = left + right - 1;
+                    if (arr[left - 1] > copy[right - 1]) arr[out] = arr[--left];
+                    else arr[out] = copy[--right];
+                }
+                if (right) memcpy(arr, copy, right * sizeof(AHB_T));
+                AHB_EVENT(release, bytes, 0);
+                free(copy);
+                return;
+            }
+        }
     }
 
     /* Find the value range */
@@ -577,11 +669,9 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
         }
     }
 
-    /* Narrow range: count each value and write the values straight back. No
-     * scratch buffer or bucket pass. Used when the range holds at most
-     * 2 * count possible values, or at most count if the data is evenly
-     * spread, where the bucket route below is faster for the wider ranges. */
-    const uint64_t count_limit = (spread ? 1 : 2) * (uint64_t)count;
+    /* Sparse histograms become expensive to scan as they grow. Allow
+     * up to twice as many slots as keys only for small uneven inputs. */
+    const uint64_t count_limit = (spread || count >= AHB_RADIX_SPREAD_MIN ? 1 : 2) * (uint64_t)count;
     unsigned low_bits = 0;
     /* A fixed suffix (including a nonzero tag) vanishes in offsets from
      * the minimum. Only pay for a full verification if the sample suggests
@@ -639,16 +729,17 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
      * 192; 144 or more counts as ordered. So does an array in which nearly
      * every element is smaller than the one eight places on (or nearly every
      * one larger), which is how data a few places out of position looks. */
-    int keep_buckets = 0, local_order = 0, interleaved = 0;
+    int keep_buckets = 0, local_order = 0, interleaved = 0, moving_runs = 0;
     if (count >= 1024) {
         const size_t step = count / 64;
         const AHB_U far_apart = span / 64;
-        unsigned score = 0, even_up = 0, odd_up = 0, far = 0, late = 0, close_two = 0;
+        unsigned moving = 0, score = 0, even_up = 0, odd_up = 0, far = 0, late = 0, close_two = 0;
         for (i = 0; i < 64; i++) {
             const AHB_T *w = arr + i * step;
             int inversions = (w[0] > w[1]) + (w[0] > w[2]) + (w[0] > w[3]) + (w[1] > w[2]) + (w[1] > w[3]) + (w[2] > w[3]);
             score += (unsigned)(inversions > 3 ? inversions - 3 : 3 - inversions);
             late += w[8] < w[0];
+            moving += (w[0] > w[8] ? (AHB_U)w[0] - (AHB_U)w[8] : (AHB_U)w[8] - (AHB_U)w[0]) > span / 1024;
             far += (w[0] > w[1] ? (AHB_U)w[0] - (AHB_U)w[1] : (AHB_U)w[1] - (AHB_U)w[0]) > far_apart;
             close_two += (w[0] > w[2] ? (AHB_U)w[0] - (AHB_U)w[2] : (AHB_U)w[2] - (AHB_U)w[0]) <= far_apart;
             if ((i * step) & 1) {
@@ -660,6 +751,11 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
             }
         }
         local_order = score >= AHB_LOCAL_ORDER || late <= 3 || late >= 61;
+
+        /* Locally sorted batches may still sweep across the entire
+         * range many times. Check diversity before routing them to radix:
+         * periodic waves often visit the very same values every cycle. */
+        moving_runs = local_order && far < 16 && moving >= 48;
 
         /* Interleaved sequences: neighbours are far apart in value, yet the
          * array is ordered at a longer stride. Two sequences, each rising or
@@ -701,7 +797,9 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
             for (i = 1; i < 64; i++) {
                 if (((AHB_U)sample[i] - min_u) / cell != ((AHB_U)sample[i - 1] - min_u) / cell) occupied++;
             }
-            if (occupied < 32) {
+            /* At larger sizes, several clusters still leave many
+             * expensive subproblems. Reserve buckets for tighter groups. */
+            if (occupied < (count < AHB_RADIX_SPREAD_MIN ? 32u : 8u)) {
                 AHB_EVENT(clustered, count, occupied);
                 keep_buckets = 1;
             }
@@ -750,7 +848,7 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
      * evenly spaced keys in a 512-byte bitmap. Random keys fill about
      * 2590 bits, a half-random mix at least about 1600, and a palette
      * of 1024 keys cannot fill more than 1024. This is only a hint. */
-    if (repeats && !keep_buckets && radix_fits && count >= AHB_RADIX_SPREAD_MIN) {
+    if (((repeats && !keep_buckets) || moving_runs) && radix_fits && count >= AHB_RADIX_SPREAD_MIN) {
         uint64_t seen[64] = {0};
         unsigned occupied = 0;
         const size_t step = count / 4096;
@@ -761,7 +859,7 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
             seen[slot >> 6] |= bit;
         }
         AHB_EVENT(diversity, count, occupied);
-        keep_buckets = occupied < 1536;
+        keep_buckets = occupied < (moving_runs ? 2048u : 1536u);
     } else if (repeats) {
         keep_buckets = 1;
     }
@@ -1051,6 +1149,7 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
 #undef AHB_FEW_BUCKETS
 #undef AHB_CROWDED
 #undef AHB_SPARSE_FN
+#undef AHB_DIGITS_FN
 #undef AHB_RADIX_FN
 #undef AHB_BULK_FN
 #undef AHB_COMPARE_FN
