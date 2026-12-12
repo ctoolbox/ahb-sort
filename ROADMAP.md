@@ -1,6 +1,17 @@
 # Roadmap
 
-The [latest comparison](README.md#recursive-bucket-workspace) uses `150616d` as its baseline. [Set 8](README.md#set-8-and-radix-partitioning) used `50f6fcd`. Earlier results against `3a1e209` are still in the [README](README.md#native-x86-64-results). Some open items retain the numbers that motivated them.
+The [latest comparison](README.md#sparse-counting-with-outliers) uses `77f7d5d` as its baseline. [Set 9](README.md#recursive-bucket-workspace) used `150616d`. [Set 8](README.md#set-8-and-radix-partitioning) used `50f6fcd`. Earlier results against `3a1e209` are still in the [README](README.md#native-x86-64-results). Some open items retain the numbers that motivated them.
+
+## Set 10 cycle
+
+- [x] Reserve 12 new inputs in `d2ff249` before tuning on the previous 122.
+- [x] Sweep distinct key limits. Scale the limit from 256 to 512 and enable recovery from 16,384 elements. At 10,000 elements, sorting a half-size suffix measured 0.60× in an ARM64 trial.
+- [x] Reuse counted prefixes and separate scattered outliers. Check the exception limit, the merge boundary, duplicate keys in the suffix and failed allocations across all four types.
+- [x] Time set 10 once per platform after tuning. At 5M the 12 inputs averaged 1.38× on ARM64 and 1.50× on Intel against `77f7d5d`. See the [sparse counting comparison](README.md#sparse-counting-with-outliers).
+- [ ] Investigate 10,000-key random plateaus and scattered outliers. Record individual rounds and check the effect of long runs of identical keys. Compare independent counter lanes with counting each run once.
+- [ ] Check the remaining losses against `150616d` on ARM64. At 100,000, asymmetric tails measured 0.79× and 0.80×. At 5M, 997 staircases measured 0.85× and 0.86×, and 13 shard sequences measured 0.88× and 0.90×.
+- [ ] Repeat the Intel regressions on “up, then down from top” (0.75–0.81×), powers of two and 100 distinct wide keys. Check compiler sensitivity on paths whose decisions stayed the same.
+- [ ] Prepare set 11 before using set 10 for tuning.
 
 ## Set 9 cycle
 
@@ -10,7 +21,8 @@ The [latest comparison](README.md#recursive-bucket-workspace) uses `150616d` as 
 - [x] Compare wide and narrow buckets for interleaved streams. Limit the wider counter table to cases with both local order and even spread.
 - [x] Time set 9 after tuning. Geometric means ranged from 1.01× to 1.04× on ARM64 and 1.01× to 1.05× on Intel. [See timings and memory costs](README.md#recursive-bucket-workspace).
 - [ ] Investigate alternating blocks at 100,000 on ARM64 (0.80× and 0.85×) and 13 shard sequences at 5M on Intel (0.87×). Recheck the memory tradeoff of the 5M riffle on AMD.
-- [ ] Prepare set 10 before tuning on set 9. Investigate asymmetric tails at 100,000, which measured 0.75× on ARM64.
+- [x] Prepare set 10 before tuning on set 9.
+- [ ] Investigate asymmetric tails at 100,000, which measured 0.75× on ARM64.
 
 ## Set 8 cycle
 
@@ -78,7 +90,7 @@ Against a three-pass radix sort unless stated; below 1 means AHB Sort is slower.
 
 ## 2. Measurement that stays in the repository
 
-- [x] The tuning inputs and nine additional sets are in `experiments/baselines.cpp`. Select them with `--set` and compare an earlier header with `make compare REF=<revision>`.
+- [x] The tuning inputs and ten additional sets are in `experiments/baselines.cpp`. Select them with `--set` and compare an earlier header with `make compare REF=<revision>`.
 - [x] The randomized comparison against `qsort` is `make fuzz`.
 - [x] CI runs `make fuzz`, builds the baselines program and checks every
   sort's output on all shape sets at 20,000 elements.
@@ -98,9 +110,7 @@ version before the radix route existed, so each item says where it stands now.
 Listed in the order they will be tried.
 
 - [x] **Bit-range compression.** Check the sample first. Scan the full array for differing bits only when compression could enable counting.
-- [ ] **Keep the work when the sparse sort gives up.** Today a 257th distinct
-  value throws away everything counted so far. Keep the counted prefix, sort
-  only the rest, and merge. This might help inputs with a long repeated prefix.
+- [x] **Keep the work when the sparse sort gives up.** Sort and merge the suffix after a long counted prefix. Gather scattered exceptions in bounded storage when a sample predicts few misses. See the [timings and peak memory](README.md#sparse-counting-with-outliers).
 - [x] **Alternate buffers in recursive bucket distribution.** Children borrow the original slice and return the location of their result. See the [allocation measurements](README.md#allocations-at-5m-signed-keys).
 - [x] **Use known ranges for dense buckets.** Skip the scan and sample when the bucket has at least 256 elements, its endpoints differ and its range fits a histogram of at most one slot per element.
 - [ ] **Reduce the remaining copies and allocations.** Measure how often deeper calls copy a completed slice and when it is worth borrowing scratch for the other routes. Sparse children still benefit from finding their true range.

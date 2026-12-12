@@ -98,7 +98,7 @@ If 48 of the 64 samples fit in a band narrower than an eighth of the element cou
 
 ## Inputs Outside the Tuning Set 🧪
 
-The thresholds in the sort were chosen by timing the six inputs above, so those numbers flatter it. Nine further sets of shapes are in `experiments/baselines.cpp`. Sets 1–8 have since been used for tuning or regression checks. Set 7 was written before the classification and compression changes and first timed on ARM64 after the changes were complete. The same code was subsequently tested on x86-64.
+The thresholds in the sort were chosen by timing the six inputs above, so those numbers flatter it. Ten further sets of shapes are in `experiments/baselines.cpp`. Sets 1–9 have since been used for tuning or regression checks. [Set 10](#sparse-counting-with-outliers) was reserved for the latest comparison. Set 7 was written before the classification and compression changes and first timed on ARM64 after the changes were complete. The same code was subsequently tested on x86-64.
 
 ### Changes on the earlier inputs
 
@@ -294,6 +294,52 @@ Each entry is the median of seven ratios of previous time to current time, with 
 
 At 5M full-width random keys, AMD's median times were 98.28 ms for AHB and 56.17 ms for the previous header. The simple LSD implementation took about as long as AHB. Even with the same default seed, the two x86 runners disagreed. Intel measured 66.52 ms against 73.49 ms previously, while AMD measured 98.03 ms against 72.95 ms. These results motivated a comparison of digit widths on the same runner.
 
+## Sparse counting with outliers
+
+[The native comparison](https://github.com/ctoolbox/ahb-sort/actions/runs/48983307849) measures `9113293` against `77f7d5d`, which already includes the bucket workspace changes. Ratios divide the previous time by the new time, so values above 1 favour the new header. Reproduce the signed comparison with `make compare-pair REF=77f7d5d ARGS="--set all 10000 100000 1000000 5000000"`.
+
+### Tenth set
+
+The 12 inputs in `d2ff249` were checked for correctness during development and timed once per platform after tuning. Each entry is the geometric mean across those inputs.
+
+| CPU | 10,000 | 100,000 | 1M | 5M |
+|---|---:|---:|---:|---:|
+| Apple Silicon, Apple Clang 21 | 1.00× | 1.23× | 1.32× | 1.38× |
+| Intel Xeon Platinum 8573C, GCC 15.2 | 1.04× | 1.28× | 1.38× | 1.50× |
+
+Four inputs explain the gains at 5M. Growing catalog left 713,457 keys to sort after the distinct key limit was reached. Periodic returns scattered 48,091 misses through the array. Overlapping windows and 343 colors fit under the new 512-key limit. On ARM64 the other eight ratios ranged from 0.99× to 1.01×.
+
+| Held-out input, 5M | ARM64 | Intel |
+|---|---:|---:|
+| Growing catalog | 3.09× | 3.57× |
+| Periodic returns | 3.16× | 2.84× |
+| Overlapping windows | 2.60× | 3.22× |
+| 343 colors | 1.96× | 3.79× |
+
+### Earlier sparse inputs at 5M
+
+The first ARM64 run excluded set 10. Peak bytes count live AHB heap allocations on ARM64, excluding the input array. Use `make trace ARGS="--set set1 --set set2 --set set5 --set set7 --set set8 5000000"` to see which decisions account for them.
+
+| Input | ARM64 | ARM64 repeat | Intel | Peak bytes before | After |
+|---|---:|---:|---:|---:|---:|
+| 300 distinct | 1.45× | 1.44× | 2.37× | 20,112,844 | 34,816 |
+| 257 distinct | 1.12× | 1.17× | 1.88× | 20,272,772 | 34,816 |
+| 200 distinct with 2% random tail | 2.64× | 2.59× | 3.22× | 28,392,504 | 490,912 |
+| 200 distinct with 2% scattered outliers | 3.08× | 3.09× | 3.00× | 20,057,344 | 1,284,816 |
+| Half few, half random | 1.90× | 1.93× | 1.39× | 20,057,344 | 10,090,624 |
+| Near powers of two | 3.53× | 3.55× | 2.25× | 28,396,800 | 34,816 |
+| Expanding range | 0.98× | 0.98× | 0.99× | 20,028,672 | 20,028,672 |
+
+Previously the tail case discarded counts for 4,900,056 keys. The new sort handles just 99,688 remaining keys separately. With scattered outliers it gathers 99,694 misses, releases the temporary buffer and sorts those misses before merging. Sampling avoids allocating that buffer for the expanding range. A successful sparse sort on 100 distinct values costs an extra 1,024 bytes at 5M signed keys.
+
+### Limits
+
+At 10,000 keys the scattered case measured 0.90× on ARM64 and 0.86–0.90× in five follow-up runs. Random plateaus at that size measured 1.03× and 0.37× in the two ARM64 comparisons against `77f7d5d`. In a separate check of nine batches of 31 rounds, the median for the previous header varied between roughly 8 and 23 µs, while the new header stayed near 21–23 µs. The cause remains open.
+
+On Intel, random plateaus and scattered outliers at 10,000 measured 0.88× and 0.93× respectively. Across the four sizes, “up, then down from top” measured 0.75–0.81×. At 1M, powers of two measured 0.84× and 100 distinct wide keys measured 0.85×. These are single-run results.
+
+The 5M uniform range-1e9 input took 11.765 and 11.850 ms on ARM64. For 5M uniform 64-bit keys the median of three paired ratios was 1.00× on ARM64 and 1.00× on Intel. Run `make compare-wide REF=77f7d5d ARGS="--seeds 3 100000 1048576 5000000"`.
+
 ## Recursive bucket workspace
 
 [The native comparison](https://github.com/ctoolbox/ahb-sort/actions/runs/48981347003) tests `c183a08` against the merged header at `150616d`. The public sort functions are unchanged. During distribution each key moves into scratch, so the corresponding original slice becomes available to sort that bucket. A child returns the buffer holding its result. The parent copies only the ranges that still need moving. A deeper call may still need a copy when the child finishes in the other buffer.
@@ -325,7 +371,7 @@ Geometric means across the 12 held-out inputs follow. A single run and differenc
 | Apple Silicon, Apple Clang 21 | 1.04× | 1.01× | 1.02× | 1.02× |
 | Intel Xeon 6975P-C, GCC 15.2 | 1.05× | 1.05× | 1.01× | 1.01× |
 
-At 100,000, seven unequal bands reached 1.37× on ARM64 and 1.72× on Intel. Asymmetric tails reached 0.75× and 0.97× respectively. These shapes remain outside the tuning inputs.
+At 100,000, seven unequal bands reached 1.37× on ARM64 and 1.72× on Intel. Asymmetric tails reached 0.75× and 0.97× respectively. These shapes were held out for the set 9 comparison.
 
 ### Earlier inputs and tradeoffs
 
@@ -469,8 +515,10 @@ AHB Sort is built on the foundation of bucket sort but incorporates several opti
    - No scratch buffer or bucket pass needed
 
 5. **Sparse Path for Few Distinct Values**
-   - If the sample has repeats, counts the distinct values in a 4,096-slot hash table, sorts them, and writes each back as many times as it occurred
-   - Gives up as soon as it has seen more than 256 distinct values
+   - If the sample has repeats, count distinct keys in a 4,096-slot hash table. The distinct key limit is `floor(n / 32)` clamped to 256–512. Sort those keys by insertion and expand their counts.
+   - At 16,384 elements or more, keep the counts if the first key beyond the limit appears after at least half the input. Sort the remaining suffix and merge it in place. The number of counted keys left always equals the distance between the write position and the unread suffix.
+   - For an earlier overflow after at least 4,096 keys, probe 64 positions in the remainder. If at most eight probes miss, keep counting hits and gather misses in a buffer of `floor(n / 16)` keys. Copy them to the suffix only on success, then release the buffer before sorting the suffix.
+   - If the sample rejects the attempt, the buffer fills and another key misses, or allocation fails, the input is still intact for another route.
 
 6. **Radix Path**
    - For spans up to 33 bits, the direct route starts at 1,024 elements or 65,536 when evenly spread. [Wider spans](#wider-radix-passes) have higher thresholds.
@@ -483,7 +531,7 @@ AHB Sort is built on the foundation of bucket sort but incorporates several opti
 7. **Bucket Path**
    - Aims for n / 2 buckets, or n buckets for evenly spread data
    - For more than 2²¹ elements, the usual limits are n / 4096 for evenly spread data and 8,192 for other data. When the evenly spread input also shows both local order and interleaving, use n / 4 to keep the individual buckets small.
-   - That limit is skipped where it would not help: for nearly sorted data, which fills the buckets in sequence anyway; when the sample falls into fewer than 32 of the 8,192 buckets, because narrow buckets isolate clusters at once; and when the sparse path got through more than half the array before giving up
+   - Skip that limit for nearly sorted data, which already fills buckets in sequence, or if the sample hits fewer than 32 of the 8,192 buckets, where narrow buckets isolate clusters quickly.
    - Rounds the bucket width up to a power of two, so the bucket index is a single shift
    - Counts, computes offsets, then distributes into one scratch buffer, with the loop for each chosen from how often neighbours share a bucket
    - **Second thoughts after counting:** the bucket sizes are then known exactly. If the data is not locally ordered or interleaved, the range fits the radix path, and the sizes show that finishing will be slow, the array goes to the radix path before anything has been moved. "Slow" means more than 512 buckets hold over 64 elements and the sum of squared sizes exceeds 32n; or, where the bucket count was limited, more than 512 buckets are in use
@@ -570,12 +618,12 @@ make test       # correctness tests against qsort, with AddressSanitizer and UBS
 make benchmark  # the benchmark behind the numbers above
 make fuzz       # randomized comparison against qsort, with the same sanitizers
 make variants   # timing comparison of experimental variants (see experiments/)
-make check-baselines  # sanitized comparison on all 122 inputs at 20,000
+make check-baselines  # sanitized comparison on all 134 inputs at 20,000
 make trace ARGS="--set set5 5000000"  # inspect decisions without timing
 make wide ARGS="1000000 5000000"     # 64-bit LSD and MSD alternatives
 make wide ARGS="--sweep --seeds 3 1048576 5000000"
 make compare-wide REF=50f6fcd ARGS="--seeds 3 1048576 5000000"
-make compare-pair REF=150616d ARGS="--set set9 10000 100000 1000000 5000000"
+make compare-pair REF=77f7d5d ARGS="--set set10 10000 100000 1000000 5000000"
 make baselines  # comparison against std::sort, pdqsort, ska_sort and two radix sorts
 make compare REF=origin/main ARGS="--set all"   # the same, with an earlier version alongside
 ```
@@ -589,6 +637,7 @@ Define `AHB_TRACE` as a callback macro before including the header. Each call su
 - `allocs` counts successful allocations across all calls. `reused` counts requests served by an existing counter table. `known` counts attempts to use a parent bucket’s bounds directly.
 - `stream_buckets` reports the element count and target bucket count. `final_insertion` reports the element count and the largest bucket.
 - `occupancy` reports total and used buckets. `buckets` reports the element count and largest bucket. `radix` reports the element count and planned passes. Constant digits may be skipped. `partition` reports the element count and number of high-bit partitions.
+- `sparse` reports the element count and number of distinct keys. `sparse_tail` gives the count and suffix length. `sparse_spill` and `spill_rejected` give the count and number of misses gathered or encountered at rejection.
 - `merge_tail` reports the element count and copied tail length. `reverse_tail` reports the element count and the first index reversed.
 - `compressed` reports the count and low bits removed. `diversity` reports the count and occupied bitmap bits. Other events identify decisions such as `local_order`, `interleaved`, `clustered`, `crowded` and `fallback`.
 
