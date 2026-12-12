@@ -1,8 +1,26 @@
 # Roadmap
 
-What is left to do on AHB Sort, in the order it is planned. Numbers quoted here
-were measured on an Apple M3 Max at 5,000,000 32-bit elements unless stated
-otherwise; the README has the full tables.
+The [latest comparison](README.md#set-8-and-radix-partitioning) uses `50f6fcd` as its baseline. Earlier results against `3a1e209` are still in the [README](README.md#native-x86-64-results). Some open items retain the numbers that motivated them.
+
+## Set 8 cycle
+
+- [x] Reserve 12 new inputs before changing dispatch. Compare the two headers as separate C translation units in rotating order.
+- [x] Sweep 8–11 bit digits and combinations of high-bit partitioning and local radix passes on ARM64 and x86-64. The x86-64 wide route now shares one scratch allocation across all 512 partitions and uses the known high bits to bound the remaining passes.
+- [x] Protect fixed-stride permutations and periodic waves when classifying short ordered batches. Check both streams when an even sampling stride might hide a random stream.
+- [x] Reuse an ascending prefix when a small input ends with a short unsorted tail. Reverse a disjoint falling suffix in place.
+- [x] Recheck the new routes against `qsort` for success and allocation failure. Include empty partitions and skipped digits that change the final buffer.
+- [x] Time set 8 once after tuning. Its geometric means were 0.99–1.01× on ARM64 and 0.99–1.02× on AMD against `50f6fcd`.
+- [ ] Prepare set 9 before using set 8 for tuning.
+
+## Review follow-up
+
+- [x] Guard the combined radix, dense-bulk and bucket allocations against overflow. Exercise boundary arithmetic without allocating huge arrays. Fix the fuzzer's size limits and the signed-wide benchmark generator.
+- [x] Add optional route, occupancy, depth, peak workspace and fallback tracing. Verify the crowded-bucket failure path for all four types.
+- [x] Write set 7 before changing dispatch. Run it once after tuning. Keep the results independent until the next round.
+- [x] Check stride-two distances and estimate diversity for mixed inputs.
+- [x] Verify shared low bits before counting compressed offsets.
+- [x] Compare four to six radix passes with an MSD partition. Keep additional passes for large inputs and leave the MSD variant in `experiments/wide.cpp`.
+- [x] Run the [native x86-64 workflow](.github/workflows/benchmark.yml) on Intel and AMD and [compare with ARM64](README.md#native-x86-64-results). The results differ across machines and sizes. Keep the existing thresholds pending more measurements.
 
 ## Rules for any change
 
@@ -17,30 +35,16 @@ otherwise; the README has the full tables.
 
 Against a three-pass radix sort unless stated; below 1 means AHB Sort is slower.
 
-- [ ] **A hashed counter at 5M elements** (`i * 2654435761`): 0.50x, 24.7 ms
-  against 12.3. Found by the fifth shape set and not looked into yet. At 1M
-  and 100,000 elements it is within 15%.
-- [ ] **Mixed arrays where the sample sees repeats.** "One third one value"
-  is 0.63x at 1M and 100,000; "half few-distinct, half random" 0.7x to 0.8x
-  at every size; "half duplicates" 0.85x at 100,000. Fixed only above 2^21
-  elements, where the bucket count is limited and the check after counting
-  can tell.
-- [ ] **Many narrow clusters.** "Sawtooth" (1,000 clusters) is 0.56x at
-  100,000 and 0.79x at 1M. The array arrives in rising order, which blocks
-  the exit to the radix route, but each bucket then holds elements from
-  thousands of cycles.
-- [ ] **Heavy tails and skew at 100,000 elements.** "Cauchy tails" 0.67x,
-  "log-uniform" 0.73x, "two clusters" 0.73x, "two far bands" 0.68x at 1M.
-  At these sizes fewer than 512 buckets are crowded, so the exit to the
-  radix route does not fire.
-- [ ] **"Random walk" at 1M**: 0.61x. Not looked into.
-- [ ] **Behind pdqsort at 10,000 elements:** "sorted + 5% random tail"
-  (0.47x) and "up, then down from the top" (0.68x). Small arrays have had
-  little attention so far.
-- [ ] **Found by the sixth shape set, not looked into:** "riffle of two
-  sorted halves" (0.84x at 5M), "drifting random walk" at 5M (0.85x), "weak
-  band, 60%" at 1M (0.87x), and "sorted and random, alternating" at 100,000
-  (0.50x).
+- [ ] **Set 7.** Mixed-direction batches and expanding ranges improved on ARM64. Alternating blocks and jitter with swaps still need work. Check tagged pages at 100,000, where repeated timings varied even when the route stayed the same.
+- [x] **Large wide keys on AMD.** Compared 8–11 bit digits with partitioning on an EPYC 9V74. A second 1M signed run against `3a1e209` gave 0.87× on set 4, after 0.78× on the earlier EPYC. The final comparison with `50f6fcd` on an EPYC 9V45 showed 1.82×, 2.08× and 1.98× at 5M for uniform 44-, 55- and 64-bit inputs. See the [sweep and follow-up comparisons](README.md#set-8-and-radix-partitioning).
+- [ ] **AMD regressions on small and sparse inputs.** Repeat the 0.78× result for random plateaus at 10,000, 0.80× for reversed blocks at 100,000 and 0.86–0.87× for powers of two and 100 distinct wide values at 1M. Check code layout and compiler sensitivity before changing dispatch.
+- [ ] **Partition threshold.** Measure around 2²² keys and on more CPUs. Include clustered, partially ordered and skewed 64-bit inputs. Compare against partitioning at widths already using 9 or 10 bits, especially 45 and 56 bits. Check the effect of working-set size before considering CPU detection.
+- [x] **Full-width keys near the six-pass threshold.** Checked seven seeds at and around 1,048,576 on ARM64. At that size the median speedup against `3a1e209` was 0.93× on ARM64 and 1.26× on AMD. A higher threshold could hurt AMD.
+- [x] **Many narrow clusters.** Sawtooth now takes radix even when each short cycle is rising. Fixed strides still use buckets.
+- [ ] **Heavy tails and skew.** The new cluster cutoff helped Cauchy tails at 100,000 and two far bands at 1M. Two tight clusters still use buckets and remain slower than radix at 100,000 on ARM64.
+- [x] **Random walk at 1M.** Limiting large counting tables to n slots avoided scanning 1.67M counters.
+- [x] **Behind pdqsort at 10,000 elements.** The short-tail merge and suffix reversal both pulled ahead on the two known cases.
+- [ ] **Interleaving and drift.** Investigate riffle of two halves at 100,000 and 5M and drifting walk at 5M. Alternating sorted/random at 100,000 and the 60% band at 1M improved.
 - [ ] **A few thousand distinct values** ("5000 distinct"): 0.76x of the
   previous version at 5M. A deliberate trade against arrays that are half
   duplicates, which look the same after counting.
@@ -49,8 +53,11 @@ Against a three-pass radix sort unless stated; below 1 means AHB Sort is slower.
   for random data. The sort avoids the radix route there, but the cause is
   not understood.
 
-Fixed:
+### Improved cases
 
+- [x] A hashed counter now takes radix directly, reaching 11.60 ms at 5M (2.34× faster). A stride-two rise only provides evidence for two streams when the two values are also close together.
+- [x] Mixtures with many distinct keys now use a bitmap to decide whether to try radix early. At 1M, one third one value improved 1.86×, half few-distinct and half random improved 1.63×, and half duplicates improved 1.28×.
+- [x] Keys with the low 16 bits clear improved 3.88× at 5M. The verified compression path uses a histogram of 32,768 slots on this input.
 - [x] Data dominated by one value or one narrow band ("cluster + 1%
   outliers" 19.6 ms to 2.3 ms at 5M, "90% one value" 23.2 to 3.9, "Zipf-like"
   18.6 to 2.6): the dense-bulk split.
@@ -61,18 +68,14 @@ Fixed:
 
 ## 2. Measurement that stays in the repository
 
-- [x] All five shape sets are in `experiments/baselines.cpp`, selected with
-  `--set`; `make compare REF=<revision>` times an earlier header alongside.
+- [x] The tuning inputs and eight additional sets are in `experiments/baselines.cpp`. Select them with `--set` and compare an earlier header with `make compare REF=<revision>`.
 - [x] The randomized comparison against `qsort` is `make fuzz`.
 - [x] CI runs `make fuzz`, builds the baselines program and checks every
   sort's output on all shape sets at 20,000 elements.
-- [ ] Bring `experiments/variant_bench.c` in line with the header: either add
-  the radix route as an option or retire its "current" variant.
+- [x] Retire the misleading `current` label in `experiments/variant_bench.c`. The library is `header` and the historical bucket-only variant is `bucket`.
 - [x] The baselines program sorts several copies of a small array in a row,
   so sizes below 100,000 can be timed.
-- [ ] Write a seventh shape set before the next round of changes. The fifth
-  and sixth have each been looked at once and their slow cases are listed
-  above, so fixing those turns them into tuning sets.
+- [x] Prepare an eighth independent set before addressing the set 7 results.
 - [ ] Small arrays shift by 5% to 20% with unrelated code changes ("two
   rising, interleaved" below 4,096 elements got 10% to 20% slower when the
   dense-bulk function was merely added to the file). Find out whether it is
@@ -84,22 +87,17 @@ These come from two external reviews of the code. The second review read the
 version before the radix route existed, so each item says where it stands now.
 Listed in the order they will be tried.
 
-- [ ] **Bit-range compression.** OR and AND all values during the min/max
-  pass to find the bits that never change. If the low bits are constant,
-  shift them out: values with 16 zero low bits become a 65,536-slot counting
-  sort where two radix passes are used today. Cheap to add, helps aligned
-  addresses, quantized values and timestamps, and may bear on the
-  bit-reversed counter.
+- [x] **Bit-range compression.** Check the sample first. Scan the full array for differing bits only when compression could enable counting.
 - [ ] **Keep the work when the sparse sort gives up.** Today a 257th distinct
   value throws away everything counted so far. Keep the counted prefix, sort
-  only the rest, and merge. Aimed at the repeated-value losses in section 1.
-- [ ] **Alternate source and destination buffers in the bucket route**
+  only the rest, and merge. This might help inputs with a long repeated prefix.
+- [ ] **Alternate buffers in the general recursive bucket route**
   so that recursive calls write their result where it is needed, with one
-  scratch allocation and no copy back. The radix route already works this
-  way; the bucket route still allocates per recursive call and copies the
-  whole array back. An earlier attempt at shared scratch alone showed no
+  scratch allocation and no copy back. The high-bit partition already
+  reuses original slices. General recursion still allocates per child
+  and copies the whole array back. An earlier attempt at shared scratch alone showed no
   gain, so measure before adopting.
-- [ ] **Pass the known range down to recursive calls** in place of a new
+- [ ] **Pass the known range down to general bucket recursion** in place of a new
   sorted check, min/max scan and sample for every bucket. Matters less than
   when it was proposed, because wide uniform data no longer recurses, but it
   still applies to clustered and skewed data on the bucket route.
@@ -112,14 +110,11 @@ Listed in the order they will be tried.
   counters) and, as loops chosen per pass, for the bucket route.
 - [ ] **The same for the counting and sparse paths**, where a repeated value
   still makes each update wait on the last.
-- [x] **Split off a dense bulk**: done, see "Fixed" in section 1.
+- [x] **Split off a dense bulk**: done, see "Improved cases" in section 1.
 - [ ] **A weaker bulk.** The split needs 75% of the sample in the band; "weak
-  band, 60%" and "one third one value" fall short of that and stay slow.
-- [ ] **Timing on a second machine.** Every constant was tuned on one CPU.
-  Time the sort on an x86 machine before deciding whether cache sizes need
-  to be read at run time.
-- [ ] **Cache sizes read at run time**, only if the previous item shows the
-  constants do not carry over.
+  band, 60%" and "one third one value" fall short of that. The latter now benefits from the diversity check.
+- [x] **Timing on other machines.** Completed native GitHub Actions benchmarks on an Intel Xeon 6975P-C and an AMD EPYC 9V45.
+- [ ] **Cache sizes read at run time.** First isolate the effect of working set size, digit width and compiler on repeated runs. The current measurements do not identify the cause of the platform differences.
 - [ ] **Caller-supplied workspace.** An entry point that takes a scratch
   buffer, so a caller can sort without any `malloc`. An API addition, not a
   speed-up; easier once buffers alternate.
@@ -130,14 +125,11 @@ Listed in the order they will be tried.
   data still takes the bucket route.
 - [ ] **SIMD sorting networks for small buckets, and prefetching.** Lowest
   priority: platform-specific in a header that is portable C today.
-- [ ] **Audit allocation sizes for 32-bit `size_t`.** The bucket route checks
-  the sum of its two sizes but not the multiplications before it, and the
-  radix route checks neither. An overflow needs an array close to the size
-  of the address space, so this is a check to write down, not a known bug.
+- [x] Check workspace sizes and test the largest representable sums. Still run a full build on a 32-bit target when one is available.
 
 Targets set by the second review, for wide random data at 5M elements:
 
-- [x] Under 15 ms, level with a radix sort: now 11.6 ms.
+- [x] Under 15 ms, level with a radix sort. The latest ARM64 run measured 11.89 ms.
 - [ ] Under 10 ms, set as a research goal.
 
 ## 4. Further out
@@ -156,9 +148,7 @@ Targets set by the second review, for wide random data at 5M elements:
   wide data. Decide whether to keep it as the answer there, or treat it as
   the bar that a bucket-based design has to reach, and whether the name and
   the README's framing should follow.
-- **64-bit values wider than 33 bits** still take the bucket route (1.0x to
-  1.2x against a byte-wise radix sort). A fourth and fifth radix pass, or a
-  most-significant-digit split first, has not been tried.
+- **64-bit dispatch thresholds.** The extra passes help most at intermediate widths. Gather more distributions and seeds before changing the five- and six-pass cutoffs.
 
 ## Done
 
@@ -177,7 +167,7 @@ Targets set by the second review, for wide random data at 5M elements:
 
 - Software write combining: no gain on this machine.
 - A budgeted insertion pass for nearly sorted input.
-- Shared scratch space across recursive calls.
+- Shared scratch alone across general recursive calls. The new high-bit partition also eliminates range discovery in each child.
 - Rank prediction (bucket boundaries from the sample's distribution): 12–20%
   faster on skewed data, 15% slower on uniform data.
 - Leaving the radix route when digit counts are nearly equal.

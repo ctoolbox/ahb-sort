@@ -1,0 +1,79 @@
+name: Native benchmarks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/native-benchmarks]
+    paths:
+      - .github/workflows/benchmark.yml
+      - ahb_sort.h
+      - experiments/baselines.cpp
+      - experiments/wide.cpp
+      - Makefile
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      REF: 50f6fcd6c7b33220da7b6654ef2ecaee67d81bb7
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Record native x86-64 environment
+        run: |
+          test "$(uname -m)" = x86_64
+          lscpu
+          gcc --version
+          g++ --version
+          cpu=$(lscpu | awk -F ': +' '/^Model name:/ {print $2}')
+          echo "::notice title=Runner::$cpu, GCC $(gcc -dumpfullversion)"
+          echo "Comparing $GITHUB_SHA with $REF on $cpu using GCC $(gcc -dumpfullversion)." >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare wide keys with the previous header
+        run: |
+          make -s compare-wide ARGS="--seeds 3 1048576 5000000" | tee wide.txt
+          printf "\n### Unsigned 64-bit keys (milliseconds)\n\n" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' wide.txt >> "$GITHUB_STEP_SUMMARY"
+          # Keep one notice per size so the public annotations include every size.
+          awk '
+            /^seed offset/ { seed=$3 }
+            $1 ~ /^[0-9]+$/ {
+              if (n != $1) {
+                if (n) print rows
+                n=$1
+                rows="::notice title=" n " wide keys::seed n bits shape AHB LSD MSD previous (ms)"
+              }
+              rows=rows "%0A" seed " " $0
+            }
+            END { if (n) print rows }
+          ' wide.txt
+      - name: Compare 32-bit keys with the previous header
+        run: |
+          make -s compare-pair ARGS="--set all 10000 100000 1000000 5000000" | tee comparisons.txt
+          printf "\n### Signed 32-bit keys (ratios above 1 favour AHB)\n\n" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' comparisons.txt >> "$GITHUB_STEP_SUMMARY"
+          # Two notices per size keep every input below the annotation limit.
+          awk '
+            /^n =/ {
+              if (rows) print rows
+              n=$3
+              rows="::notice title=" n " signed keys::"
+            }
+            /^input / { header=$0 }
+            /^  mean, set2/ {
+              print rows "%0A" $0
+              rows="::notice title=" n " signed keys continued::" header
+              next
+            }
+            /^input |x$/ { rows=rows "%0A" $0 }
+            END { if (rows) print rows }
+          ' comparisons.txt
+      - name: Report route choices separately from timings
+        run: make trace ARGS="--set set4 --set set7 100000 1000000 5000000"

@@ -1,6 +1,8 @@
 # AHB Sort: An Optimized Bucket Sort Implementation 🚀
 
-A pet project focused on optimizing the classic bucket sort algorithm through various techniques and improvements. The result is AHB (Adaptive Hybrid Bucket) Sort, a sort for integer arrays that is much faster than the C library's `qsort`, several times faster than the bucket sort it started from, and level with or ahead of a tuned radix sort. It keeps the bucket sort for data with some order or repetition in it and hands wide, unstructured data to a radix sort of its own.
+A pet project focused on optimizing the classic bucket sort algorithm through various techniques and improvements. The result is AHB (Adaptive Hybrid Bucket) Sort, a sort for integer arrays that is much faster than the C library's `qsort`, several times faster than the bucket sort it started from, and level with or ahead of a tuned radix sort. It combines counting, sparse counting, bucket sorting and radix sorting. The choice depends on the value range, sample order and how much of the input repeats.
+
+See [the latest measurements](#set-8-and-radix-partitioning) for changes since `50f6fcd`. See the [earlier held-out comparison](#seventh-set-after-classification-and-compression) and the [native x86-64 results](#native-x86-64-results) for measurements against `3a1e209`. The earlier headline numbers and tables through set 6 describe the dense-bulk version or its predecessors.
 
 ## Performance Highlights 📊
 
@@ -12,7 +14,7 @@ Geometric mean over 6 input patterns and 5 array sizes (1,000 to 5,000,000 eleme
 
 Measured on an Apple M3 Max with Apple clang 21, `-O3 -march=native`. Numbers will differ on other machines.
 
-**Read these as best-case figures.** The sort's thresholds were tuned on these same six input shapes, and `qsort` and a byte-wise radix sort are easy targets. One of the six inputs, "cluster + 1% outliers", is also the exact case the newest path was written for; it alone lifted the first figure from 20.0x to 24.9x. Against stronger baselines on 12 shapes that played no part in the tuning, AHB Sort at 5M elements is 4.9x faster than pdqsort and 2.7x faster than a three-pass radix sort on average, and loses to that radix sort on two of the twelve; see [Inputs Outside the Tuning Set](#inputs-outside-the-tuning-set-) and [Stronger Baselines](#stronger-baselines-).
+**Read these as best-case figures.** The sort's thresholds were tuned on these same six input shapes, and `qsort` and a byte-wise radix sort are easy targets. One of the six inputs, "cluster + 1% outliers", is also the exact case the dense-bulk path was written for; it alone lifted the first figure from 20.0x to 24.9x. On the 12 inputs in set 6, the dense-bulk version at 5M elements was 4.9x faster than pdqsort and 2.7x faster than a three-pass radix sort on average, and lost to that radix sort on two of the twelve. See [Inputs Outside the Tuning Set](#inputs-outside-the-tuning-set-) and [Stronger Baselines](#stronger-baselines-).
 
 ## Detailed Results (5M Elements) 📊
 
@@ -54,7 +56,7 @@ Geometric mean speedup of AHB Sort over the 6 input patterns:
 
 Wide value ranges are where a bucket sort struggles: the elements have to be spread over a very large number of buckets, the bookkeeping stops fitting in the CPU cache, and the small buckets are finished with an insertion sort whose branches the CPU cannot predict. Profiling 5M uniform values showed 19 of the 23 ms going into sorting the cache-sized buckets, and an in-cache radix pass doing the same work in about 7 ms.
 
-So wide data with no sign of order or repetition is now sorted by an LSD radix sort on `value - minimum`, in at most three passes of at most 11 bits. Subtracting the minimum means only the bits the data actually uses are sorted. With 32-bit elements, in milliseconds:
+In the original measurements below, wide unordered 32-bit data went to an LSD radix sort on `value - minimum` in up to three passes of at most 11 bits. Subtracting the minimum means only the bits the data actually uses are sorted. With 32-bit elements, in milliseconds:
 
 | Input | Elements | Before | AHB Sort | Radix (base 256) | vs radix |
 |---|---|---|---|---|---|
@@ -96,7 +98,36 @@ If 48 of the 64 samples fit in a band narrower than an eighth of the element cou
 
 ## Inputs Outside the Tuning Set 🧪
 
-The thresholds in the sort were chosen by timing the six inputs above, so those numbers flatter it. Six further sets of shapes have been written as checks, and all of them are in `experiments/baselines.cpp`. The first four (56 shapes) each exposed slowdowns that were then fixed, which makes them tuning inputs as well. The fifth and sixth were each timed once, after the code they were to check was final, and nothing was changed in response.
+The thresholds in the sort were chosen by timing the six inputs above, so those numbers flatter it. Eight further sets of shapes are in `experiments/baselines.cpp`. Sets 1–7 have since been used for tuning or regression checks. Set 7 was written before the classification and compression changes and first timed on ARM64 after the changes were complete. The same code was subsequently tested on x86-64.
+
+### Changes on the earlier inputs
+
+The table shows speedups over `3a1e209` on inputs used during development, measured with `make compare REF=3a1e209 ARGS="--set set1 --set set3 --set set4 --set set5 1000000 5000000"`. The hashed counter used to look like two ordered streams. Checking stride-two distances sends it to radix directly. A second check estimates how many different keys are present when samples contain repeats.
+
+| Input | 1M speedup | 5M speedup | Current time at 5M |
+|---|---:|---:|---:|
+| Hashed counter | 1.24× | 2.34× | 11.60 ms |
+| Low 16 bits clear | 3.81× | 3.88× | 2.51 ms |
+| One third one value | 1.86× | 1.21× | 15.52 ms |
+| Half few-distinct, half random | 1.63× | 1.36× | 16.63 ms |
+| Half duplicates | 1.28× | 1.07× | 15.15 ms |
+| Two rising streams | 1.00× | 1.01× | 6.29 ms |
+| Four rising streams | 1.03× | 0.98× | 6.83 ms |
+| Seven rising streams | 0.97× | 1.00× | 7.04 ms |
+
+### Seventh set after classification and compression
+
+Apple Silicon, Apple Clang 21, `-O3 -march=native`. Each ratio is the other implementation's time divided by AHB's time. Values above 1 favour AHB. The rows show geometric means over 12 signed 32-bit inputs.
+
+| Elements | vs `3a1e209` | vs pdqsort | vs radix-2048 |
+|---|---|---|---|
+| 100,000 | 1.07× | 4.65× | 1.20× |
+| 1,000,000 | 1.20× | 5.41× | 1.44× |
+| 5,000,000 | 1.10× | 5.18× | 1.57× |
+
+At 5M, tagged pages improved 2.15× and alternating blocks improved 1.38× over the previous header. Jitter with swaps took 15.72 ms (0.90×). Mixed-direction batches were nearly unchanged but still trailed radix-2048 (0.76× at 5M, 0.58× at 1M). Small differences in a single run may be noise.
+
+To reproduce the comparison, run `make compare REF=3a1e209 ARGS="--set set7 100000 1000000 5000000"`. The harness checks the result against `std::sort` and takes the best of 31 rounds at 100,000 and nine at the larger sizes.
 
 ### Sixth set: after the dense-bulk split
 
@@ -143,7 +174,7 @@ Timed once after the changes described under [Counters that wait on themselves](
 
 - **Against the version before it** the geometric mean was 1.19x at 5M, 1.22x at 1M and 1.24x at 100,000 elements, with a largest slowdown of 9%.
 - **Against pdqsort** 5.4x at 5M, winning every shape at every size; **against the three-pass radix sort** 1.9x.
-- **A hashed counter at 5M is twice as slow as the radix sort** (24.7 ms against 12.3), and was before. **Half few-distinct, half random** is 0.7x to 0.8x of the radix sort at every size, **two far bands at 1M** 0.68x and **strided permutation at 1M** 0.80x. The dense-bulk split left all of these unchanged.
+- **The earlier version on a hashed counter at 5M was twice as slow as the radix sort** (24.7 ms against 12.3), and was before. **Half few-distinct, half random** is 0.7x to 0.8x of the radix sort at every size, **two far bands at 1M** 0.68x and **strided permutation at 1M** 0.80x. The dense-bulk split left all of these unchanged.
 
 ### Shapes used for tuning
 
@@ -167,7 +198,7 @@ Shapes that are still behind the three-pass radix sort: "one third one value" at
 
 ## Stronger Baselines 🥊
 
-`qsort` is an easy target, so `make baselines` times AHB Sort against `std::sort`, [pdqsort](https://github.com/orlp/pdqsort), [ska_sort](https://github.com/skarupke/ska_sort) (in place, and its out-of-place `ska_sort_copy`) and two LSD radix sorts: the byte-wise one from the main benchmark and one with 11-bit digits, which needs three passes instead of four. The two third-party headers are downloaded on first use and are not part of this repository. `make compare REF=<revision>` adds an earlier version of the header to the same table.
+`qsort` is an easy target, so `make baselines` times AHB Sort against `std::sort`, [pdqsort](https://github.com/orlp/pdqsort), [ska_sort](https://github.com/skarupke/ska_sort) (in place, and its out-of-place `ska_sort_copy`) and two LSD radix sorts: the byte-wise one from the main benchmark and one with 11-bit digits, which needs three passes instead of four. The build downloads the two third-party headers on first use. Both downloads and cached copies must match SHA-256 digests in the Makefile. `make compare REF=<revision>` adds an earlier version of the header to the same table.
 
 Geometric mean of each sort's time divided by AHB Sort's, 32-bit elements (above 1 means AHB Sort is faster). "Tuning" is the six inputs of the main benchmark, "other" is set 3:
 
@@ -180,15 +211,15 @@ Geometric mean of each sort's time divided by AHB Sort's, 32-bit elements (above
 | 5,000,000 | tuning | 9.8x | 9.3x | 8.7x | 5.1x | 4.4x | 4.1x |
 | 5,000,000 | other | 6.9x | 6.6x | 5.9x | 1.8x | 1.8x | 1.6x |
 
-- **Comparison sorts:** across all 86 shapes of the seven sets, pdqsort is not ahead on any at 100,000 elements or more. Below that it can be: at 10,000 elements "sorted + 5% random tail" was 0.47x and "up, then down from the top" 0.68x.
+- **Comparison sorts:** across the original 86 shapes of the first seven sets, pdqsort is not ahead on any at 100,000 elements or more. Below that it can be: at 10,000 elements "sorted + 5% random tail" was 0.47x and "up, then down from the top" 0.68x.
 - **Out-of-place radix sorts:** on wide data with no structure AHB Sort is level with the three-pass radix sort (1.03x to 1.10x), since it is doing the same work. It is ahead wherever there is order or repetition.
 - **Where it wins:** narrow ranges (4x to 8x against the three-pass radix sort), few distinct values (4x to 6x), and ordered or run-structured data (2x to 4x).
-- Sets 1 to 4 have all been used to adjust the sort; the fifth and sixth sets above are the independent ones.
+- Sets 5 and 6 were independent when these measurements were made. Set 7 is the latest independent comparison.
 - The radix sorts here are handed a scratch buffer allocated in advance, while AHB Sort allocates its own, which favours them slightly. One run on a busy machine; treat gaps under about 10% as noise.
 
 ## 64-bit Elements 📏
 
-The first three tables are for 32-bit elements (`int`). The same benchmark with `int64_t` elements, over 10 input patterns (the six above plus four that need more than 32 bits), gives a geometric mean of:
+The earlier dense-bulk version was measured with `int64_t` elements over ten input patterns. Its geometric mean speedups were
 
 - 17.9x faster than `qsort`
 - 3.2x faster than an eight-pass byte-wise radix sort
@@ -208,7 +239,135 @@ At 5M elements (best of 7 runs, in milliseconds):
 | 100 distinct over 1e18 | 4.32 | 122.80 | 76.91 | 28.5x | 17.8x |
 | Exponential, scale 1e15 | 29.10 | 428.67 | 30.09 | 14.7x | 1.0x |
 
-The radix route only takes ranges of up to 33 bits, so it helps 64-bit elements whose values fit in that (the first six rows) and not the four inputs that really use 64 bits. Those still go through the buckets, and their recursive calls reach the radix route once the range has narrowed.
+### Wider radix passes
+
+The header at `50f6fcd` can sort 34–44 varying bits in four passes from 65,536 elements. For 45–64 bits it can use five or six passes from 1,048,576 elements. Smaller arrays in these ranges stay on the bucket route. The order and repetition checks still apply.
+
+Run `make compare-wide REF=3a1e209 ARGS="100000 1048576 5000000"` to compare unsigned 64-bit keys with the previous header, a simple least-significant-digit (LSD) sort and a most-significant-digit (MSD) partition followed by AHB within each bucket. The harness rotates the running order, checks every result against `std::sort` and reports the best of eight rounds. Times in ms on the same ARM64 machine as set 7.
+
+| Input | Elements | Current | Previous | LSD | MSD |
+|---|---:|---:|---:|---:|---:|
+| Uniform, 34 bits | 100,000 | 0.31 | 0.48 | 0.31 | 0.84 |
+| Uniform, 64 bits | 1,048,576 | 5.49 | 5.11 | 5.81 | 7.24 |
+| Uniform, 44 bits | 5,000,000 | 18.59 | 35.62 | 19.77 | 27.27 |
+| Uniform, 55 bits | 5,000,000 | 23.92 | 35.76 | 24.99 | 27.52 |
+| Uniform, 64 bits | 5,000,000 | 26.81 | 35.72 | 28.07 | 27.53 |
+| Skewed, 64 bits | 5,000,000 | 30.54 | 44.44 | 33.37 | 39.43 |
+
+Results depend on the input and seed. On the main benchmark's full-width signed generator, a separate paired run at 5M measured 27.19 ms against 26.61 ms for the previous header. The new route has a clearer advantage on the intermediate widths.
+
+#### Sensitivity to the input sample
+
+The [seven-seed comparison](#unsigned-64-bit-keys) uses starting states from `88172645463325252` through `88172645463325258`. Two earlier ARM64 runs at 5M both gave a median 1.38× for uniform 44-bit keys and 0.96× for uniform 64-bit keys.
+
+For uniform full-width keys, the default seed gave the largest gain. Tracing the bucket route with the longer radix passes disabled showed 8,192 buckets for that seed and 1,024 for the other six. The sample determines whether the old route treats the data as evenly spread. The default-seed result therefore overstates the typical gain for this input.
+
+## Native x86-64 results
+
+The following results predate the digit sweep. Two GitHub Actions runs on Ubuntu used GCC 15.2 and `-O3 -march=native`. The [Intel Xeon 6975P-C run](https://github.com/ctoolbox/ahb-sort/actions/runs/48969200198) used the default seed. The [AMD EPYC 9V45 run](https://github.com/ctoolbox/ahb-sort/actions/runs/48970120744) used seven seeds for wide keys. Both compared the same sorting code with `3a1e209` on the same runner within each run. Ratios above 1 favour the current version. Runner load, compiler and processor all affect these results.
+
+### Signed 32-bit keys on AMD
+
+| Input | 100,000 | 1,000,000 | 5,000,000 |
+|---|---:|---:|---:|
+| Hashed counter | 1.72× | 0.79× | 2.88× |
+| Low 16 bits clear | 0.99× | 5.21× | 4.87× |
+| Half few-distinct, half random | 1.78× | 1.43× | 1.36× |
+| Half duplicates | 2.06× | 0.84× | 1.06× |
+| Set 7 geometric mean | 1.13× | 1.05× | 1.10× |
+
+Set 7 at 5M improved by the same factor on ARM64 and AMD. The gains were uneven. At 1M the geometric means for sets 1, 3, 4 and 5 were 0.88×, 0.88×, 0.78× and 0.87× respectively on AMD. These sizes warrant a repeat before tuning.
+
+### Unsigned 64-bit keys
+
+Each entry is the median of seven ratios of previous time to current time, with the same input for each pair. Reproduce the comparison using `make compare-wide REF=3a1e209 ARGS="--seeds 7 100000 1048576 5000000"`. ARM64 used Apple Clang 21. The smaller size in this table is the threshold for five and six passes.
+
+| Input | ARM64 1,048,576 | AMD 1,048,576 | ARM64 5M | AMD 5M |
+|---|---:|---:|---:|---:|
+| Uniform, 34 bits | 1.44× | 2.09× | 1.61× | 1.41× |
+| Uniform, 44 bits | 1.35× | 1.82× | 1.39× | 0.74× |
+| Uniform, 45 bits | 1.13× | 1.62× | 1.27× | 1.18× |
+| Uniform, 55 bits | 1.08× | 1.45× | 1.09× | 0.60× |
+| Uniform, 56 bits | 0.96× | 1.39× | 1.04× | 0.83× |
+| Uniform, 64 bits | 0.93× | 1.26× | 0.97× | 0.57× |
+| Skewed, 64 bits | 1.15× | 1.53× | 1.19× | 0.85× |
+
+At 5M full-width random keys, AMD's median times were 98.28 ms for AHB and 56.17 ms for the previous header. The simple LSD implementation took about as long as AHB. Even with the same default seed, the two x86 runners disagreed. Intel measured 66.52 ms against 73.49 ms previously, while AMD measured 98.03 ms against 72.95 ms. These results motivated a comparison of digit widths on the same runner.
+
+## Set 8 and radix partitioning
+
+[The current comparison](https://github.com/ctoolbox/ahb-sort/actions/runs/48974808571) measures `220efd9` against `50f6fcd`. The two headers are compiled as separate C translation units with identical flags. The C++ driver rotates their order and checks against `std::sort`. Use `make compare-pair` to time just the two headers or `make compare` to include the other sorts.
+
+### Held-out signed inputs
+
+Set 8 was written in `03d73fd` and first timed after the sorting code was fixed at `220efd9`. Its twelve shapes include counters from independent shards, missing readings, repeated runs, three page tags, a walk with resets and local reversals. The entries are geometric means of previous time divided by current time. Values above 1 favour the new header. Each sort gets 31 rounds below 1M and nine otherwise, with its best time used per input.
+
+| CPU | 10,000 | 100,000 | 1M | 5M |
+|---|---:|---:|---:|---:|
+| Apple Silicon, Apple Clang 21 | 0.99× | 0.99× | 1.01× | 1.01× |
+| AMD EPYC 9V45, GCC 15.2 | 0.99× | 1.00× | 1.02× | 1.00× |
+
+These results are close to parity. At 5M, individual ratios ranged from 0.97× to 1.14× on ARM64 and 0.92× to 1.08× on AMD. The gains below come from specific workloads.
+
+### Wide keys in the final header
+
+Run `make compare-wide REF=50f6fcd ARGS="--seeds 3 1048576 5000000"`. Each time is the median of three seed-specific best times in milliseconds. Each speedup is the median of the three paired ratios. The final [AMD EPYC 9V45 run](https://github.com/ctoolbox/ahb-sort/actions/runs/48974808571) used GCC 15.2. Compare the two headers within each run since CPU and runner load can differ.
+
+| 5M unsigned keys | AMD previous | AMD current | AMD speedup | ARM64 speedup |
+|---|---:|---:|---:|---:|
+| Uniform 34 bits | 41.72 | 41.61 | 1.00× | 0.99× |
+| Uniform 44 bits | 85.41 | 46.88 | 1.82× | 1.01× |
+| Uniform 45 bits | 51.87 | 51.86 | 1.00× | 1.00× |
+| Uniform 55 bits | 104.82 | 50.43 | 2.08× | 1.01× |
+| Uniform 56 bits | 74.56 | 74.20 | 1.00× | 1.00× |
+| Uniform 64 bits | 108.62 | 54.75 | 1.98× | 1.00× |
+| Skewed 64 bits | 125.70 | 76.83 | 1.64× | 1.15× |
+
+At 1,048,576 keys the AMD ratios for uniform 44, 55 and 64 bits were 1.81×, 2.00× and 1.79×. The same three on ARM64 were 1.00×, 1.02× and 1.00×.
+
+### Digit sweep
+
+Run `make wide ARGS="--sweep --seeds 3 1048576 5000000"`. The sweep compares fixed digits of 8 to 11 bits and four combinations of partition and digit widths. For example, 9+10 means distributing by the high nine bits, then sorting each partition with 10-bit digits. The candidates share a histogram across partitions and alternate between the original array and one scratch allocation. They know the range from the first split. A skipped constant digit can change which buffer holds the result, so the final copy depends on the actual pass count.
+
+Median milliseconds over three seeds at 5M uniform keys. These are experimental candidates in [the sweep at `03d73fd`](https://github.com/ctoolbox/ahb-sort/actions/runs/48973568127). Each measurement takes the best of five rounds. The ARM64 comparison used Apple Clang 21.
+
+| CPU | Bits | Original | LSD 8 | LSD 9 | LSD 10 | LSD 11 | 9+10 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| AMD EPYC 9V74 | 44 | 105.69 | 69.60 | 68.17 | 71.82 | 106.48 | 62.55 |
+| AMD EPYC 9V74 | 55 | 127.54 | 80.33 | 86.16 | 82.68 | 129.83 | 67.37 |
+| AMD EPYC 9V74 | 64 | 137.78 | 89.87 | 92.29 | 91.14 | 136.46 | 76.97 |
+| Apple Silicon | 44 | 19.77 | 25.49 | 22.14 | 24.06 | 20.55 | 23.42 |
+| Apple Silicon | 55 | 24.94 | 29.42 | 36.11 | 27.26 | 26.22 | 25.95 |
+| Apple Silicon | 64 | 28.00 | 32.97 | 39.31 | 32.88 | 29.66 | 31.32 |
+
+At 1,048,576 keys on the same AMD runner, a flat 10-bit sort took 11.18 ms for 64-bit keys versus 12.07 ms with partitioning. The size cutoffs are heuristics. The timings alone do not identify which part of the memory hierarchy caused the difference.
+
+The header uses 10-bit digits on x86-64 when the original schedule would take at least four passes of 11 bits and there are at least 2²⁰ keys. From 2²² keys, it partitions those inputs first. This affects 41–44, 51–55 and 61–64 varying bits. A full-width sort of 5M 64-bit keys allocates 40,030,720 bytes once, including 512 partition counters and seven tables of 1,024 counters. Other targets keep the earlier digit schedule. Define `AHB_SMALL_DIGITS` as 0 or 1 before including the header to compare schedules.
+
+[An intermediate run on an Intel Xeon Platinum 8573C](https://github.com/ctoolbox/ahb-sort/actions/runs/48974161120) measured 1.54×, 1.75× and 1.79× speedups for 5M uniform 44-, 55- and 64-bit keys respectively. The same run tried four 8-bit passes for 31–32 bits. That change slowed the 5M hashed counter to 0.74× and uniform 31-bit keys to 0.86×, so the final version retains three passes.
+
+### Classification and short tails
+
+Speedups on ARM64 against `50f6fcd` using `make compare-pair REF=50f6fcd ARGS="--set all 10000 100000 1000000 5000000"`. At 10,000 elements the two short-run cases also beat pdqsort in a separate full comparison by 4.76× and 9.18× respectively.
+
+| Input | Elements | Speedup |
+|---|---:|---:|
+| Sorted with 5% random tail | 10,000 | 10.43× |
+| Rising then descending from the top | 10,000 | 13.66× |
+| Alternating sorted and random | 100,000 | 1.58× |
+| Cauchy tails | 100,000 | 1.52× |
+| Riffle of two halves | 100,000 | 0.82× |
+| Tagged pages | 100,000 | 1.00× |
+| Sawtooth | 1M | 2.31× |
+| Random walk | 1M | 2.49× |
+| Two far bands | 1M | 2.52× |
+| Mixed direction batches | 1M | 2.23× |
+| Mixed direction batches | 5M | 1.76× |
+| Expanding range | 5M | 1.32× |
+
+On the final AMD run, 1M sawtooth improved 3.31×, random walk 2.34× and mixed batches 2.49×. Set 4 at 1M averaged 1.02× against `50f6fcd`. Some inputs lost ground. At 1M, 100 distinct wide keys and powers of two measured 0.87× and 0.86×. At 100,000, blocks of 16 reversed measured 0.80×.
+
+On ARM64, riffle and tagged pages still take the same routes. Earlier runs at 100,000 gave 0.76–0.86× for riffle and 0.84–1.00× for tagged pages. The 5M uniform range-1e9 input took 11.89 ms.
 
 ## Performance Summary 🎯
 
@@ -221,14 +380,13 @@ The radix route only takes ranges of up to 33 bits, so it helps 64-bit elements 
 
 2. **Where it is level or loses**
    - Wide data with no order or repetition (random, exponential, Gaussian): radix sorted, 1.3x to 1.6x faster than a byte-wise radix sort and level with a three-pass one
-   - Mixed arrays where the sample sees repeats but most elements are unrelated (a third of the elements equal, half the array few-distinct): 0.6x to 0.8x of a three-pass radix sort below about 2M elements
-   - Very regular data that looks random to the sample: a hashed counter at 5M elements is twice as slow as a radix sort
+   - Some interleaved streams and large skewed inputs remain sensitive to the sample. See the [roadmap](ROADMAP.md).
 
 3. **Caveats**
    - `qsort` calls its comparator through a function pointer, so it is a slow baseline; an inlined comparison sort would be closer. The radix sort is a plain byte-wise one. [Stronger Baselines](#stronger-baselines-) has both.
    - The main benchmark uses the inputs the sort was tuned on; see [Inputs Outside the Tuning Set](#inputs-outside-the-tuning-set-).
    - The benchmark sorts `int` arrays whose values are all non-negative and at most 1e9, because the original bucket sort baseline cannot handle wider ranges. AHB Sort itself handles the full range of every supported type, and the tests cover it.
-   - Every threshold was tuned on 32-bit data on one machine, an Apple M3 Max; the 64-bit variants use the same settings. The array size at which AHB Sort switches to fewer buckets (2^21 elements) reflects that machine's caches (128 KB L1, 16 MB L2) and is probably not the best choice elsewhere.
+   - The thresholds were tuned on Apple Silicon. The [x86-64 measurements](#native-x86-64-results) show how the effect can change with array size and processor.
    - The strategy is chosen from a sample of 64 elements, so it can be wrong. The result is always correctly sorted; a wrong guess only costs speed. About 1 in 12 evenly spread inputs fails the evenly-spread test by chance. "Random, full 64-bit" at 1,000,000 elements looks like one such case in the benchmark (7.2 ms, against 5.0 ms for "Random, range 1e18").
 
 ## How It Works 🔍
@@ -237,7 +395,8 @@ AHB Sort is built on the foundation of bucket sort but incorporates several opti
 
 1. **Initial Checks**
    - Handles edge cases (empty or single-element arrays)
-   - Detects already sorted sequences, and turns a descending one round
+   - Detects already sorted sequences and reverses descending sequences
+   - From 1,024 elements, checks for a rising prefix covering at least a quarter of the input. If the remaining run descends from the peak and the two ranges do not overlap, reverses just the final run. Below 65,536 elements, a tail of at most n/8 keys can instead be sorted separately and merged backwards into the prefix.
    - Uses insertion sort for small arrays (n ≤ 16)
    - Finds the minimum and maximum in one pass
 
@@ -247,7 +406,7 @@ AHB Sort is built on the foundation of bucket sort but incorporates several opti
    - *Repeats*: two samples are equal, so there may be few distinct values
    - *Nearly sorted*: at least 48 of the 63 neighbouring samples are already in order, or at least 48 of the 64 samples are in order with the element right after them (which catches arrays made of sorted runs), or the samples change direction at most 7 times (which catches long rising and falling stretches). Random data gives about 32, 32 and 41
    - *Locally ordered*: at the same 64 places, windows of four consecutive elements are mostly monotone, or nearly every element is smaller than the one eight places on (or nearly every one larger). This is what separates data that arrives in order from data that is only sorted in the large
-   - *Interleaved*: neighbours are far apart in value, yet the array is ordered at a longer stride
+   - *Interleaved* means neighbours are far apart in value, yet the array is ordered at a longer stride. The two-stream test also requires at least 32 of 64 stride-two differences to be within 1/64 of the span. An even sampling stride can miss disorder in the other stream, so a strong signal in one stream triggers a check of the other.
 
 3. **Dense Bulk with a Wide Rest**
    - For arrays of 4,096 elements or more: if 48 of the 64 samples fit in a band narrower than an eighth of the element count and than a sixteenth of the whole range, counts the elements in the band and copies the rest aside in one pass, sorts the rest on its own, and writes everything back in order
@@ -255,7 +414,8 @@ AHB Sort is built on the foundation of bucket sort but incorporates several opti
    - Gives up, with the array untouched, if more than half the elements turn out to lie outside the band
 
 4. **Counting Path for Narrow Ranges**
-   - If the range is at most 2n (at most n for evenly spread data), counts each value and writes the values straight back
+   - Counts each value and writes the values straight back when there are at most n possible values. For uneven inputs below 65,536 elements this limit is 2n.
+   - For wider ranges at 4,096 elements or more, check whether the sample shares low bits. If removing those bits would fit a histogram of at most n slots, verify the entire array first. Count shifted offsets from the minimum and restore the suffix on output. This also handles a shared nonzero tag.
    - No scratch buffer or bucket pass needed
 
 5. **Sparse Path for Few Distinct Values**
@@ -263,13 +423,12 @@ AHB Sort is built on the foundation of bucket sort but incorporates several opti
    - Gives up as soon as it has seen more than 256 distinct values
 
 6. **Radix Path**
-   - Taken when the sample shows no repeats, the range fits in 33 bits, the array has at least 1,024 elements (65,536 if evenly spread; below that the bucket path is faster), and none of these says the buckets will do better:
-     - the data is locally ordered or interleaved, because elements that arrive in order make the bucket path two to three times faster than a radix sort
-     - clusters: the sample falls into fewer than 32 of 8,192 equal slices of the range
-     - dense data: the middle half of the sample spans fewer values than an eighth of the element count
-     - a few thousand distinct values: on arrays of 65,536 or more, repeats among 256 further samples
-   - Sorts on `value - minimum` in at most three passes of at most 11 bits, counting all digits in one pass and skipping a pass in which every element has the same digit
-   - Counts into two alternating sets of counters, and picks each pass's loop from how often neighbours share a digit (see [Counters that wait on themselves](#counters-that-wait-on-themselves))
+   - For spans up to 33 bits, the direct route starts at 1,024 elements or 65,536 when evenly spread. [Wider spans](#wider-radix-passes) have higher thresholds.
+   - Prefer buckets for locally ordered or interleaved data, fewer than 8 occupied slices out of 8,192 (32 below 65,536 elements), or a middle half of the sample spanning fewer than n/8 values.
+   - At 65,536 elements or more, check 256 more samples for repeats if the first 64 had none. If either sample shows repeats and radix is otherwise suitable, hash 4,096 sampled keys into a 512-byte bitmap. At least 1,536 occupied bits suggest enough diversity to try radix directly.
+   - Locally ordered runs can sweep across the range repeatedly. When neighbours are usually close but at least 48 sampled windows move over 1/1,024 of the span in eight steps with varying increments, require 2,048 occupied bitmap bits to use radix. This protects periodic waves and fixed strides.
+   - Sort offsets from the minimum in up to seven passes of at most 11 bits. Count the low digits together, skipping constant digits during distribution. See [the digit sweep](#set-8-and-radix-partitioning) for the x86-64 settings.
+   - Use two alternating sets of counters for one to three passes, or one set for four to seven passes. Select each pass's loop from how often neighbours share a digit (see [Counters that wait on themselves](#counters-that-wait-on-themselves)).
 
 7. **Bucket Path**
    - Aims for n / 2 buckets, or n buckets for evenly spread data
@@ -301,7 +460,7 @@ AHB Sort is built on the foundation of bucket sort but incorporates several opti
 ### 3. Memory Management
 - Single contiguous allocation for the scratch buffer and bucket bookkeeping
 - One 32-bit counter per bucket: it holds the bucket's size, then its write position, and ends up marking where the next bucket starts
-- Falls back to an in-place sort if that allocation fails
+- Falls back to the C library’s `qsort` if bucket allocation fails
 
 ### 4. Distribution Techniques
 - Shift-based bucket indexing
@@ -360,9 +519,27 @@ make test       # correctness tests against qsort, with AddressSanitizer and UBS
 make benchmark  # the benchmark behind the numbers above
 make fuzz       # randomized comparison against qsort, with the same sanitizers
 make variants   # timing comparison of experimental variants (see experiments/)
+make check-baselines  # sanitized comparison on all 110 inputs at 20,000
+make trace ARGS="--set set5 5000000"  # inspect decisions without timing
+make wide ARGS="1000000 5000000"     # 64-bit LSD and MSD alternatives
+make wide ARGS="--sweep --seeds 3 1048576 5000000"
+make compare-wide REF=50f6fcd ARGS="--seeds 3 1048576 5000000"
+make compare-pair REF=50f6fcd ARGS="--set set8 100000 1000000 5000000"
 make baselines  # comparison against std::sort, pdqsort, ska_sort and two radix sorts
 make compare REF=origin/main ARGS="--set all"   # the same, with an earlier version alongside
 ```
+
+### Tracing decisions
+
+Define `AHB_TRACE` as a callback macro before including the header. Each call supplies an event name string and two `size_t` values. The default build has no trace state. See `experiments/baselines.cpp` for the collector used by `make trace`.
+
+- `enter` and `leave` carry the element count and element size. Their nesting gives recursion depth.
+- `allocate`, `release` and `allocation_failed` report byte counts. Zero requested bytes indicates arithmetic overflow. Peak memory covers live AHB heap allocations and excludes the caller's array, stack and library `qsort`.
+- `occupancy` reports total and used buckets. `buckets` reports the element count and largest bucket. `radix` reports the element count and planned passes. Constant digits may be skipped. `partition` reports the element count and number of high-bit partitions.
+- `merge_tail` reports the element count and copied tail length. `reverse_tail` reports the element count and the first index reversed.
+- `compressed` reports the count and low bits removed. `diversity` reports the count and occupied bitmap bits. Other events identify decisions such as `local_order`, `interleaved`, `clustered`, `crowded` and `fallback`.
+
+The [native benchmark workflow](.github/workflows/benchmark.yml) runs manually or on changes to benchmark code and build inputs on the `codex/native-benchmarks` branch. Its summary records the x86-64 runner, compiler and comparisons of both headers on the same machine. Timing is kept separate from trace collection and CI correctness checks.
 
 ## Future Improvements 🔮
 

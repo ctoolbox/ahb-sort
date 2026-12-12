@@ -16,11 +16,6 @@
 #include <time.h>
 #include "../ahb_sort.h"
 
-// Only used by variants without power-of-two bucket widths
-static inline int ahbv_clamp_index(int index, int bucket_count) {
-    return index >= bucket_count ? bucket_count - 1 : index;
-}
-
 static inline void ahbv_insertion_sort(int *arr, int size) {
     for (int i = 1; i < size; i++) {
         int key = arr[i];
@@ -40,21 +35,20 @@ static int ahbv_compare_ints(const void *a, const void *b) {
 
 // ---- Variants --------------------------------------------------------------
 //
-// "current" is the bucket route of ahb_sort.h expressed through the template.
-// It does not include the header's radix route for wide, unstructured data,
-// so "header" is much faster than "current" on the wide inputs below.
+// "header" runs the library as shipped. "bucket" is a historical
+// bucket-only reference from before the radix and dense-bulk routes.
 // The others:
 //
 //   sampled   the header before sparse counting, the spread-aware counting
 //             limit and the bucket caps were added
-//   no_caps   current without the bucket caps for large arrays
+//   no_caps   bucket without the bucket caps for large arrays
 //   early     the first version of the caps: from 2^18 elements for data that
 //             is not evenly spread, with weaker guards and a 1024-slot sparse
 //             table. Fast on the inputs below, but up to 3x slower than
 //             "sampled" on other shapes (two clusters, sorted runs).
-//   wc16      current with software write combining in the capped scatter
+//   wc16      bucket with software write combining in the capped scatter
 
-#define AHB_FN v_current
+#define AHB_FN v_bucket
 #define AHB_OPT_COUNTING 8
 #define AHB_OPT_POW2 1
 #define AHB_OPT_DIVISOR 2
@@ -137,7 +131,7 @@ static const struct {
     sort_fn sort;
 } variants[] = {
     {"header", header},
-    {"current", v_current},
+    {"bucket", v_bucket},
     {"sampled", v_sampled},
     {"no_caps", v_no_caps},
     {"early", v_early},

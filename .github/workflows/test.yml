@@ -22,5 +22,9 @@ jobs:
         run: make fuzz CC=${{ matrix.cc }}
       - name: Build the baselines comparison and check every sort's output
         run: |
-          make release/baselines
-          ./release/baselines --set all 20000
+          make check-baselines
+          make release/baselines release/wide debug/trace
+          ./release/baselines --check --set all 20000
+          ./release/wide 65537
+          ./release/wide --sweep 65537
+          ./debug/trace --set set5 100000
