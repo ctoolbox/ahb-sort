@@ -2,7 +2,7 @@
 
 A pet project focused on optimizing the classic bucket sort algorithm through various techniques and improvements. The result is AHB (Adaptive Hybrid Bucket) Sort, a sort for integer arrays that is much faster than the C library's `qsort`, several times faster than the bucket sort it started from, and level with or ahead of a tuned radix sort. It combines counting, sparse counting, bucket sorting and radix sorting. The choice depends on the value range, sample order and how much of the input repeats.
 
-The [latest measurements](#seventh-set-after-classification-and-compression) compare this version with `3a1e209` on 12 held-out inputs. The earlier headline numbers and tables through set 6 describe the dense-bulk version or its predecessors.
+See the [held-out comparison](#seventh-set-after-classification-and-compression) and the [native x86-64 results](#native-x86-64-results) for measurements against `3a1e209`. The earlier headline numbers and tables through set 6 describe the dense-bulk version or its predecessors.
 
 ## Performance Highlights 📊
 
@@ -98,7 +98,7 @@ If 48 of the 64 samples fit in a band narrower than an eighth of the element cou
 
 ## Inputs Outside the Tuning Set 🧪
 
-The thresholds in the sort were chosen by timing the six inputs above, so those numbers flatter it. Seven further sets of shapes are in `experiments/baselines.cpp`. Sets 1–6 have since been used for tuning or regression checks. Set 7 was written before the latest performance changes and timed once after the changes were complete.
+The thresholds in the sort were chosen by timing the six inputs above, so those numbers flatter it. Seven further sets of shapes are in `experiments/baselines.cpp`. Sets 1–6 have since been used for tuning or regression checks. Set 7 was written before the latest performance changes and first timed on ARM64 after the changes were complete. The same code was subsequently tested on x86-64.
 
 ### Changes on the earlier inputs
 
@@ -258,19 +258,41 @@ Results depend on the input and seed. On the main benchmark's full-width signed 
 
 #### Sensitivity to the input sample
 
-To repeat the 5M unsigned comparison across seven seeds, run `make compare-wide REF=3a1e209 ARGS="--seeds 7 5000000"`. The two ARM64 runs below used starting states from `88172645463325252` through `88172645463325258`. Each entry is the median of seven ratios of previous time to current time, with the same input for each pair.
-
-| Input | First run | Second run |
-|---|---:|---:|
-| Uniform, 34 bits | 1.61× | 1.61× |
-| Uniform, 44 bits | 1.38× | 1.38× |
-| Uniform, 45 bits | 1.28× | 1.28× |
-| Uniform, 55 bits | 1.09× | 1.09× |
-| Uniform, 56 bits | 1.04× | 1.04× |
-| Uniform, 64 bits | 0.96× | 0.96× |
-| Skewed, 64 bits | 1.17× | 1.17× |
+The [seven-seed comparison](#unsigned-64-bit-keys) uses starting states from `88172645463325252` through `88172645463325258`. Two earlier ARM64 runs at 5M both gave a median 1.38× for uniform 44-bit keys and 0.96× for uniform 64-bit keys.
 
 For uniform full-width keys, the default seed gave the largest gain. Tracing the bucket route with the longer radix passes disabled showed 8,192 buckets for that seed and 1,024 for the other six. The sample determines whether the old route treats the data as evenly spread. The default-seed result therefore overstates the typical gain for this input.
+
+## Native x86-64 results
+
+Two GitHub Actions runs on Ubuntu used GCC 15.2 and `-O3 -march=native`. The [Intel Xeon 6975P-C run](https://github.com/ctoolbox/ahb-sort/actions/runs/48969200198) used the default seed. The [AMD EPYC 9V45 run](https://github.com/ctoolbox/ahb-sort/actions/runs/48970120744) used seven seeds for wide keys. Both compared the same sorting code with `3a1e209` on the same runner within each run. Ratios above 1 favour the current version. Runner load, compiler and processor all affect these results.
+
+### Signed 32-bit keys on AMD
+
+| Input | 100,000 | 1,000,000 | 5,000,000 |
+|---|---:|---:|---:|
+| Hashed counter | 1.72× | 0.79× | 2.88× |
+| Low 16 bits clear | 0.99× | 5.21× | 4.87× |
+| Half few-distinct, half random | 1.78× | 1.43× | 1.36× |
+| Half duplicates | 2.06× | 0.84× | 1.06× |
+| Set 7 geometric mean | 1.13× | 1.05× | 1.10× |
+
+Set 7 at 5M improved by the same factor on ARM64 and AMD. The gains were uneven. At 1M the geometric means for sets 1, 3, 4 and 5 were 0.88×, 0.88×, 0.78× and 0.87× respectively on AMD. These sizes warrant a repeat before tuning.
+
+### Unsigned 64-bit keys
+
+Each entry is the median of seven ratios of previous time to current time, with the same input for each pair. Reproduce the comparison using `make compare-wide REF=3a1e209 ARGS="--seeds 7 100000 1048576 5000000"`. ARM64 used Apple Clang 21. The smaller size in this table is the threshold for five and six passes.
+
+| Input | ARM64 1,048,576 | AMD 1,048,576 | ARM64 5M | AMD 5M |
+|---|---:|---:|---:|---:|
+| Uniform, 34 bits | 1.44× | 2.09× | 1.61× | 1.41× |
+| Uniform, 44 bits | 1.35× | 1.82× | 1.39× | 0.74× |
+| Uniform, 45 bits | 1.13× | 1.62× | 1.27× | 1.18× |
+| Uniform, 55 bits | 1.08× | 1.45× | 1.09× | 0.60× |
+| Uniform, 56 bits | 0.96× | 1.39× | 1.04× | 0.83× |
+| Uniform, 64 bits | 0.93× | 1.26× | 0.97× | 0.57× |
+| Skewed, 64 bits | 1.15× | 1.53× | 1.19× | 0.85× |
+
+At 5M full-width random keys, AMD's median times were 98.28 ms for AHB and 56.17 ms for the previous header. The simple LSD implementation took about as long as AHB. Even with the same default seed, the two x86 runners disagreed. Intel measured 66.52 ms against 73.49 ms previously, while AMD measured 98.03 ms against 72.95 ms. A single x86-wide threshold change would be premature.
 
 ## Performance Summary 🎯
 
@@ -289,7 +311,7 @@ For uniform full-width keys, the default seed gave the largest gain. Tracing the
    - `qsort` calls its comparator through a function pointer, so it is a slow baseline; an inlined comparison sort would be closer. The radix sort is a plain byte-wise one. [Stronger Baselines](#stronger-baselines-) has both.
    - The main benchmark uses the inputs the sort was tuned on; see [Inputs Outside the Tuning Set](#inputs-outside-the-tuning-set-).
    - The benchmark sorts `int` arrays whose values are all non-negative and at most 1e9, because the original bucket sort baseline cannot handle wider ranges. AHB Sort itself handles the full range of every supported type, and the tests cover it.
-   - Thresholds have only been timed on Apple Silicon. The array size at which AHB Sort switches to fewer buckets (2^21 elements) reflects that machine's caches (128 KB L1, 16 MB L2) and is probably not the best choice elsewhere.
+   - The thresholds were tuned on Apple Silicon. The [x86-64 measurements](#native-x86-64-results) show how the effect can change with array size and processor.
    - The strategy is chosen from a sample of 64 elements, so it can be wrong. The result is always correctly sorted; a wrong guess only costs speed. About 1 in 12 evenly spread inputs fails the evenly-spread test by chance. "Random, full 64-bit" at 1,000,000 elements looks like one such case in the benchmark (7.2 ms, against 5.0 ms for "Random, range 1e18").
 
 ## How It Works 🔍

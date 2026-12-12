@@ -1,6 +1,6 @@
 # Roadmap
 
-The latest comparisons use `3a1e209` as the baseline on Apple Silicon with Apple Clang 21. The [README](README.md) records the measurements and commands. Earlier open items retain the numbers that motivated them.
+The latest comparisons use `3a1e209` as the baseline on Apple Silicon with Apple Clang 21 and on Intel and AMD Linux runners with GCC 15.2. The [README](README.md) records the measurements and commands. Earlier open items retain the numbers that motivated them.
 
 ## Review follow-up
 
@@ -10,7 +10,7 @@ The latest comparisons use `3a1e209` as the baseline on Apple Silicon with Apple
 - [x] Check stride-two distances and estimate diversity for mixed inputs.
 - [x] Verify shared low bits before counting compressed offsets.
 - [x] Compare four to six radix passes with an MSD partition. Keep additional passes for large inputs and leave the MSD variant in `experiments/wide.cpp`.
-- [ ] Run the [native x86-64 workflow](.github/workflows/benchmark.yml) on hardware and compare with ARM64 before tuning per CPU. The translated x86-64 build passed correctness checks on Apple Silicon.
+- [x] Run the [native x86-64 workflow](.github/workflows/benchmark.yml) on Intel and AMD and [compare with ARM64](README.md#native-x86-64-results). The results differ across machines and sizes. Keep the existing thresholds pending more measurements.
 
 ## Rules for any change
 
@@ -26,7 +26,8 @@ The latest comparisons use `3a1e209` as the baseline on Apple Silicon with Apple
 Against a three-pass radix sort unless stated; below 1 means AHB Sort is slower.
 
 - [ ] **Set 7.** Mixed-direction batches reached 0.58× at 1M and 0.76× at 5M against radix-2048. Alternating blocks reached 0.80× and the expanding range 0.61× at 100,000. Jitter with swaps reached 0.90× against the previous header at 5M. Repeat before drawing conclusions.
-- [ ] **Full-width 64-bit keys near the six-pass threshold.** Uniform keys took 5.49 ms at 1,048,576 elements against 5.11 ms previously. Check several seeds and neighbouring sizes.
+- [ ] **Large wide keys on AMD.** At 5M the seven-seed median speedups against `3a1e209` were 0.74×, 0.60× and 0.57× for uniform 44-, 55- and 64-bit keys. These widths all use 11-bit digits. Compare 9-, 10- and 11-bit digits with bucket partitioning on the same machine before changing dispatch. Repeat the 1M signed 32-bit tests as well, especially set 4 (0.78×).
+- [x] **Full-width keys near the six-pass threshold.** Checked seven seeds at and around 1,048,576 on ARM64. At that size the median speedup against `3a1e209` was 0.93× on ARM64 and 1.26× on AMD. A higher threshold could hurt AMD.
 - [ ] **Many narrow clusters.** "Sawtooth" (1,000 clusters) is 0.56x at
   100,000 and 0.79x at 1M. The array arrives in rising order, which blocks
   the exit to the radix route, but each bucket then holds elements from
@@ -112,11 +113,8 @@ Listed in the order they will be tried.
 - [x] **Split off a dense bulk**: done, see "Improved cases" in section 1.
 - [ ] **A weaker bulk.** The split needs 75% of the sample in the band; "weak
   band, 60%" and "one third one value" fall short of that. The latter now benefits from the diversity check.
-- [ ] **Timing on a second machine.** Every constant was tuned on one CPU.
-  Time the sort on an x86 machine before deciding whether cache sizes need
-  to be read at run time.
-- [ ] **Cache sizes read at run time**, only if the previous item shows the
-  constants do not carry over.
+- [x] **Timing on other machines.** Completed native GitHub Actions benchmarks on an Intel Xeon 6975P-C and an AMD EPYC 9V45.
+- [ ] **Cache sizes read at run time.** First isolate the effect of working set size, digit width and compiler on repeated runs. The current measurements do not identify the cause of the platform differences.
 - [ ] **Caller-supplied workspace.** An entry point that takes a scratch
   buffer, so a caller can sort without any `malloc`. An API addition, not a
   speed-up; easier once buffers alternate.
