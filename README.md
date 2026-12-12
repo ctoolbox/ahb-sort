@@ -98,7 +98,7 @@ If 48 of the 64 samples fit in a band narrower than an eighth of the element cou
 
 ## Inputs Outside the Tuning Set 🧪
 
-The thresholds in the sort were chosen by timing the six inputs above, so those numbers flatter it. Ten further sets of shapes are in `experiments/baselines.cpp`. Sets 1–9 have since been used for tuning or regression checks. [Set 10](#sparse-counting-with-outliers) was reserved for the latest comparison. Set 7 was written before the classification and compression changes and first timed on ARM64 after the changes were complete. The same code was subsequently tested on x86-64.
+The thresholds in the sort were chosen by timing the six inputs above, so those numbers flatter it. Eleven further sets of shapes are in `experiments/baselines.cpp`. Sets 1–10 have since been used for tuning or regression checks. [Set 11](#repeated-keys-and-histogram-output) was reserved for the latest comparison. Set 7 was written before the classification and compression changes and first timed on ARM64 after the changes were complete. The same code was subsequently tested on x86-64.
 
 ### Changes on the earlier inputs
 
@@ -293,6 +293,54 @@ Each entry is the median of seven ratios of previous time to current time, with 
 | Skewed, 64 bits | 1.15× | 1.53× | 1.19× | 0.85× |
 
 At 5M full-width random keys, AMD's median times were 98.28 ms for AHB and 56.17 ms for the previous header. The simple LSD implementation took about as long as AHB. Even with the same default seed, the two x86 runners disagreed. Intel measured 66.52 ms against 73.49 ms previously, while AMD measured 98.03 ms against 72.95 ms. These results motivated a comparison of digit widths on the same runner.
+
+## Repeated keys and histogram output
+
+[The native comparison](https://github.com/ctoolbox/ahb-sort/actions/runs/48985352534) measures `61837ad` against the merge at `0053735`. The two headers are compiled separately with the same flags and timed in alternating order. Ratios divide the old time by the new time, so values above 1 favour the change. Use `make compare-pair REF=0053735 ARGS="--set all 10000 100000 1000000 5000000"`.
+
+### Eleventh set
+
+The 12 inputs in `53119b5` were checked for correctness before tuning and timed once per platform afterwards. The table gives geometric means for those inputs. For context, the last column covers all 146 inputs, including the 134 already used for development.
+
+| CPU | 10,000 | 100,000 | 1M | 5M | All inputs at 5M |
+|---|---:|---:|---:|---:|---:|
+| Apple Silicon, Apple Clang 21 | 1.48× | 1.46× | 1.43× | 1.43× | 1.04× |
+| AMD EPYC 9V45, GCC 15.2 | 1.37× | 1.42× | 1.17× | 1.29× | 1.05× |
+
+Three cases accounted for most of the gain on ARM64. Variable holds produced 15,780 runs at 5M. Thermostat used an 81-slot histogram and added one run length at a time. Falling steps started with equal keys and then descended, so a single reversal finished the sort without allocating. The other nine ARM64 ratios at 5M were between 0.98× and 1.13×.
+
+| Held-out input, 5M | ARM64 | AMD |
+|---|---:|---:|
+| Variable holds | 3.61× | 9.36× |
+| Thermostat | 3.66× | 1.13× |
+| Falling steps | 4.66× | 1.74× |
+
+### Earlier inputs
+
+The first ARM64 comparison excluded set 11. The second included it. The all-input figures above use the per-input ratios rounded to two decimal places.
+
+| Input | Keys | ARM64 | ARM64 repeat | AMD |
+|---|---:|---:|---:|---:|
+| Random plateaus | 10,000 | 4.41× | 4.39× | 4.80× |
+| Random plateaus | 100,000 | 3.81× | 3.85× | 8.28× |
+| Random plateaus | 5M | 4.27× | 4.09× | 12.70× |
+| Asymmetric tails | 100,000 | 1.45× | 1.45× | 2.31× |
+| Low 16 bits zero | 100,000 | 2.32× | 2.31× | 2.44× |
+| Random walk | 5M | 1.95× | 1.94× | 1.83× |
+| Alternating blocks | 100,000 | 0.85× | 0.84× | 1.00× |
+| Periodic returns | 5M | 0.86× | 0.86× | 0.95× |
+
+For random plateaus at 5M, the new sort orders 10,000 records, each storing a key and its run length. Peak AHB heap use fell from 35,621,408 to 625,000 bytes. This excludes internal storage used by the C library's `qsort`. At 10,000 keys the new header took 4.7 and 4.8 µs on ARM64. Trace the decisions separately with `make trace ARGS="--set set5 --set set9 --set set11 10000 100000 5000000"`.
+
+In an isolated ARM64 test of 1M keys and 256 possible values, four independent counter arrays took 685.6 µs for runs of 500 compared with 285.8 µs for grouped updates. For independent random keys the original single counter array was fastest. The sparse loop also keeps the choice outside the per-key lookup. Testing for runs inside each lookup slowed the 100-distinct case to 0.72× at 5M in a trial.
+
+Asymmetric tails, the compressed input with 16 fixed low bits and the random walk benefited from changing how short histogram bins are written. The loop can write four copies before checking whether a bin needs more. It advances by the true count, so subsequent bins replace the excess.
+
+On ARM64, three extra comparisons measured 0.83–0.88× on alternating blocks at 100,000 and 0.86–0.92× on periodic returns at 5M. Both inputs kept the same outer decisions, allocation counts and peak bytes. Link order affected the ratios. With Apple Clang 21 and `-O3`, linking the previous object first gave 0.87× and 0.83× for alternating blocks. Linking the current object first gave 1.00× twice. For periodic returns the corresponding pairs were 0.89× and 0.93× versus 0.97× and 0.96×. These results warrant more profiling before changing dispatch.
+
+The AMD runner measured 0.89× on swapped neighbours at 1M and 0.91× on the 10% sorted prefix at 5M. The AMD figures come from one runner and need repeating, especially for the largest gains and losses.
+
+The 5M uniform range-1e9 case took 12.135 and 11.813 ms on ARM64, both 1.00× against the merge. At 5M uniform 64-bit keys the median of three paired ratios was 1.00× on ARM64 and 1.00× on AMD. Reproduce with `make compare-wide REF=0053735 ARGS="--seeds 3 100000 1048576 5000000"`.
 
 ## Sparse counting with outliers
 
@@ -491,7 +539,7 @@ AHB Sort is built on the foundation of bucket sort but incorporates several opti
 
 1. **Initial Checks**
    - Handles edge cases (empty or single-element arrays)
-   - Detects already sorted sequences and reverses descending sequences
+   - Detects already sorted sequences and reverses descending sequences, including those that start with equal keys
    - From 1,024 elements, checks for a rising prefix covering at least a quarter of the input. If the remaining run descends from the peak and the two ranges do not overlap, reverses just the final run. Below 65,536 elements, a tail of at most n/8 keys can instead be sorted separately and merged backwards into the prefix.
    - Uses insertion sort for small arrays (n ≤ 16)
    - Finds the minimum and maximum in one pass
@@ -500,6 +548,7 @@ AHB Sort is built on the foundation of bucket sort but incorporates several opti
    - For arrays of 1,024 elements or more, looks at 64 evenly spaced elements
    - *Evenly spread*: no two samples are equal and every eighth of the value range holds at least three of them
    - *Repeats*: two samples are equal, so there may be few distinct values
+   - If at least 48 samples equal their immediate neighbour, the dense and sparse counting loops add the length of each run of equal keys in a single update.
    - *Nearly sorted*: at least 48 of the 63 neighbouring samples are already in order, or at least 48 of the 64 samples are in order with the element right after them (which catches arrays made of sorted runs), or the samples change direction at most 7 times (which catches long rising and falling stretches). Random data gives about 32, 32 and 41
    - *Locally ordered*: at the same 64 places, windows of four consecutive elements are mostly monotone, or nearly every element is smaller than the one eight places on (or nearly every one larger). This is what separates data that arrives in order from data that is only sorted in the large
    - *Interleaved* means neighbours are far apart in value, yet the array is ordered at a longer stride. The two-stream test also requires at least 32 of 64 stride-two differences to be within 1/64 of the span. An even sampling stride can miss disorder in the other stream, so a strong signal in one stream triggers a check of the other.
@@ -512,10 +561,11 @@ AHB Sort is built on the foundation of bucket sort but incorporates several opti
 4. **Counting Path for Narrow Ranges**
    - Counts each value and writes the values straight back when there are at most n possible values. For uneven inputs below 65,536 elements this limit is 2n.
    - For wider ranges at 4,096 elements or more, check whether the sample shares low bits. If removing those bits would fit a histogram of at most n slots, verify the entire array first. Count shifted offsets from the minimum and restore the suffix on output. This also handles a shared nonzero tag.
-   - No scratch buffer or bucket pass needed
+   - When the histogram has at least `floor(n / 4)` slots, write four copies of each key while at least four positions remain. Advance by its true frequency and fill any extra copies. Later writes overwrite unused copies. The last zero to three positions use the ordinary loop.
 
-5. **Sparse Path for Few Distinct Values**
-   - If the sample has repeats, count distinct keys in a 4,096-slot hash table. The distinct key limit is `floor(n / 32)` clamped to 256–512. Sort those keys by insertion and expand their counts.
+5. **Wide Ranges with Repeated Keys**
+   - If at least 60 of 64 samples match their next neighbour, try to store each consecutive run as a key and length. Stop if the first 32 runs average fewer than 64 keys or if more than `floor(n / 64)` records are needed. The input stays intact on rejection or allocation failure. On success, `qsort` orders just the records and the sort expands them into the input.
+   - If the input still needs sorting and the sample has repeats, count distinct keys in a 4,096-slot hash table. The distinct key limit is `floor(n / 32)` clamped to 256–512. Sort those keys by insertion and expand their counts.
    - At 16,384 elements or more, keep the counts if the first key beyond the limit appears after at least half the input. Sort the remaining suffix and merge it in place. The number of counted keys left always equals the distance between the write position and the unread suffix.
    - For an earlier overflow after at least 4,096 keys, probe 64 positions in the remainder. If at most eight probes miss, keep counting hits and gather misses in a buffer of `floor(n / 16)` keys. Copy them to the suffix only on success, then release the buffer before sorting the suffix.
    - If the sample rejects the attempt, the buffer fills and another key misses, or allocation fails, the input is still intact for another route.
@@ -579,7 +629,7 @@ These were measured in `experiments/` and did not help on the test machine:
 - A variance-based bucket count (the original design): slower than a fixed n / 2
 - Bucket boundaries taken from the sample's distribution, so that skewed data fills the buckets evenly: 12-20% faster on skewed data, 15% slower on uniform data, and far behind the radix route on both
 - Leaving the radix route when its digit counts come out almost exactly equal (the bit-reversed counter case): faster at 5M elements, slower at 1M
-- Counting sort for nearly sorted data whose range is under 2n: 1.5x slower, because writing the values back branches on a count that is 0, 1 or 2 with no pattern
+- An earlier trial of counting sort for nearly sorted data under 2n was 1.5× slower. Recheck that decision with the new histogram output loop.
 - Reading the four quarters of the array in step on every input: 20% slower on three interleaved sorted runs and 2x slower on small arrays whose quarters share buckets, so it is now chosen per pass
 - Sending every array that is sorted in the large to the radix path: 2x slower when elements are only a few places out of position, where radix passes run badly
 
@@ -618,12 +668,12 @@ make test       # correctness tests against qsort, with AddressSanitizer and UBS
 make benchmark  # the benchmark behind the numbers above
 make fuzz       # randomized comparison against qsort, with the same sanitizers
 make variants   # timing comparison of experimental variants (see experiments/)
-make check-baselines  # sanitized comparison on all 134 inputs at 20,000
+make check-baselines  # sanitized comparison on all 146 inputs at 20,000
 make trace ARGS="--set set5 5000000"  # inspect decisions without timing
 make wide ARGS="1000000 5000000"     # 64-bit LSD and MSD alternatives
 make wide ARGS="--sweep --seeds 3 1048576 5000000"
 make compare-wide REF=50f6fcd ARGS="--seeds 3 1048576 5000000"
-make compare-pair REF=77f7d5d ARGS="--set set10 10000 100000 1000000 5000000"
+make compare-pair REF=0053735 ARGS="--set set11 10000 100000 1000000 5000000"
 make baselines  # comparison against std::sort, pdqsort, ska_sort and two radix sorts
 make compare REF=origin/main ARGS="--set all"   # the same, with an earlier version alongside
 ```
@@ -637,11 +687,12 @@ Define `AHB_TRACE` as a callback macro before including the header. Each call su
 - `allocs` counts successful allocations across all calls. `reused` counts requests served by an existing counter table. `known` counts attempts to use a parent bucket’s bounds directly.
 - `stream_buckets` reports the element count and target bucket count. `final_insertion` reports the element count and the largest bucket.
 - `occupancy` reports total and used buckets. `buckets` reports the element count and largest bucket. `radix` reports the element count and planned passes. Constant digits may be skipped. `partition` reports the element count and number of high-bit partitions.
+- `runs` reports the input size and number of records. `runs_rejected` reports the size and number of keys scanned. `count_runs` and `sparse_runs` identify grouped updates. `write_four` reports the input size and histogram width.
 - `sparse` reports the element count and number of distinct keys. `sparse_tail` gives the count and suffix length. `sparse_spill` and `spill_rejected` give the count and number of misses gathered or encountered at rejection.
 - `merge_tail` reports the element count and copied tail length. `reverse_tail` reports the element count and the first index reversed.
 - `compressed` reports the count and low bits removed. `diversity` reports the count and occupied bitmap bits. Other events identify decisions such as `local_order`, `interleaved`, `clustered`, `crowded` and `fallback`.
 
-The [native benchmark workflow](.github/workflows/benchmark.yml) runs manually or on changes to benchmark code and build inputs on the `codex/native-benchmarks` and `codex/bucket-workspace` branches. Its summary records the x86-64 runner, compiler and comparisons of both headers on the same machine. Timing is kept separate from trace collection and CI correctness checks.
+The [native benchmark workflow](.github/workflows/benchmark.yml) runs manually or on changes to benchmark code and build inputs on the `codex/native-benchmarks`, `codex/bucket-workspace` and `codex/repeated-keys` branches. Its summary records the x86-64 runner, compiler and comparisons of both headers on the same machine. Timing is kept separate from trace collection and CI correctness checks.
 
 ## Future Improvements 🔮
 

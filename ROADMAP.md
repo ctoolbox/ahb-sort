@@ -1,6 +1,18 @@
 # Roadmap
 
-The [latest comparison](README.md#sparse-counting-with-outliers) uses `77f7d5d` as its baseline. [Set 9](README.md#recursive-bucket-workspace) used `150616d`. [Set 8](README.md#set-8-and-radix-partitioning) used `50f6fcd`. Earlier results against `3a1e209` are still in the [README](README.md#native-x86-64-results). Some open items retain the numbers that motivated them.
+The [latest comparison](README.md#repeated-keys-and-histogram-output) uses the merged header at `0053735` as its baseline. [Set 10](README.md#sparse-counting-with-outliers) used `77f7d5d`. [Set 9](README.md#recursive-bucket-workspace) used `150616d`. [Set 8](README.md#set-8-and-radix-partitioning) used `50f6fcd`. Earlier results against `3a1e209` are still in the [README](README.md#native-x86-64-results). Some open items retain the numbers that motivated them.
+
+## Set 11 cycle
+
+- [x] Merge the bucket workspace and sparse counting changes at `0053735`. Reserve 12 new inputs in `53119b5` before using set 10 for development.
+- [x] Compare independent counters with grouped updates on ARM64. Sort bounded run records on wide plateaus, group equal keys in dense and sparse counts, and reverse descending sequences that start with equal keys.
+- [x] Reduce unpredictable branches when expanding short histogram bins. Asymmetric tails at 100,000 measured 1.45× on ARM64 in both comparisons with the merge. The compressed input with 16 fixed low bits measured 2.32× and 2.31×.
+- [x] Test all four integer types across run capacity, early rejection, failed allocations, shared low bits and partial final writes.
+- [x] Time set 11 once on each platform. The geometric means at 5M were 1.43× on ARM64 and 1.29× on AMD. See the [timings, memory costs and regressions](README.md#repeated-keys-and-histogram-output).
+- [ ] Investigate alternating blocks at 100,000 and periodic returns at 5M. Collect per-function profiles for the same decisions and compare generated loops with `0053735`.
+- [ ] Repeat the AMD results for random plateaus, swapped neighbours at 1M and the 10% sorted prefix at 5M. Recheck the new routes on Intel.
+- [ ] Recheck counting for nearly sorted ranges under 2n with the new histogram output loop.
+- [ ] Prepare set 12 before using set 11 for tuning.
 
 ## Set 10 cycle
 
@@ -8,10 +20,11 @@ The [latest comparison](README.md#sparse-counting-with-outliers) uses `77f7d5d` 
 - [x] Sweep distinct key limits. Scale the limit from 256 to 512 and enable recovery from 16,384 elements. At 10,000 elements, sorting a half-size suffix measured 0.60× in an ARM64 trial.
 - [x] Reuse counted prefixes and separate scattered outliers. Check the exception limit, the merge boundary, duplicate keys in the suffix and failed allocations across all four types.
 - [x] Time set 10 once per platform after tuning. At 5M the 12 inputs averaged 1.38× on ARM64 and 1.50× on Intel against `77f7d5d`. See the [sparse counting comparison](README.md#sparse-counting-with-outliers).
-- [ ] Investigate 10,000-key random plateaus and scattered outliers. Record individual rounds and check the effect of long runs of identical keys. Compare independent counter lanes with counting each run once.
-- [ ] Check the remaining losses against `150616d` on ARM64. At 100,000, asymmetric tails measured 0.79× and 0.80×. At 5M, 997 staircases measured 0.85× and 0.86×, and 13 shard sequences measured 0.88× and 0.90×.
+- [x] Investigate 10,000-key random plateaus and compare counter lanes with grouped updates.
+- [ ] Revisit 10,000-key scattered outliers, where the expanded sparse table can cost an extra scan before giving up.
+- [ ] Check the remaining losses against `150616d` on ARM64. At 5M, 997 staircases measured 0.85× and 0.86×, and 13 shard sequences measured 0.88× and 0.90×.
 - [ ] Repeat the Intel regressions on “up, then down from top” (0.75–0.81×), powers of two and 100 distinct wide keys. Check compiler sensitivity on paths whose decisions stayed the same.
-- [ ] Prepare set 11 before using set 10 for tuning.
+- [x] Prepare set 11 before using set 10 for tuning.
 
 ## Set 9 cycle
 
@@ -22,7 +35,7 @@ The [latest comparison](README.md#sparse-counting-with-outliers) uses `77f7d5d` 
 - [x] Time set 9 after tuning. Geometric means ranged from 1.01× to 1.04× on ARM64 and 1.01× to 1.05× on Intel. [See timings and memory costs](README.md#recursive-bucket-workspace).
 - [ ] Investigate alternating blocks at 100,000 on ARM64 (0.80× and 0.85×) and 13 shard sequences at 5M on Intel (0.87×). Recheck the memory tradeoff of the 5M riffle on AMD.
 - [x] Prepare set 10 before tuning on set 9.
-- [ ] Investigate asymmetric tails at 100,000, which measured 0.75× on ARM64.
+- [x] Recheck asymmetric tails at 100,000 against `150616d`. The original 0.75× on ARM64 was followed by 0.79× and 0.80× in set 10. The set 11 output loop reached 1.35× and 1.42× against the same reference.
 
 ## Set 8 cycle
 
@@ -90,7 +103,7 @@ Against a three-pass radix sort unless stated; below 1 means AHB Sort is slower.
 
 ## 2. Measurement that stays in the repository
 
-- [x] The tuning inputs and ten additional sets are in `experiments/baselines.cpp`. Select them with `--set` and compare an earlier header with `make compare REF=<revision>`.
+- [x] The tuning inputs and eleven additional sets are in `experiments/baselines.cpp`. Select them with `--set` and compare an earlier header with `make compare REF=<revision>`.
 - [x] The randomized comparison against `qsort` is `make fuzz`.
 - [x] CI runs `make fuzz`, builds the baselines program and checks every
   sort's output on all shape sets at 20,000 elements.
@@ -121,8 +134,7 @@ Listed in the order they will be tried.
   memory. Try a rule based on bytes of working set.
 - [x] **Independent counter lanes**: done for the radix route (two sets of
   counters) and, as loops chosen per pass, for the bucket route.
-- [ ] **The same for the counting and sparse paths**, where a repeated value
-  still makes each update wait on the last.
+- [x] **Reduce dependent updates in dense and sparse counting.** Count equal runs once when at least 48 of the 64 sampled pairs match. The [set 11 comparison](README.md#repeated-keys-and-histogram-output) covers the alternative counter layouts.
 - [x] **Split off a dense bulk**: done, see "Improved cases" in section 1.
 - [ ] **A weaker bulk.** The split needs 75% of the sample in the band; "weak
   band, 60%" and "one third one value" fall short of that. The latter now benefits from the diversity check.
