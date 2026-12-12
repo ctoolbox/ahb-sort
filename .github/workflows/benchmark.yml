@@ -56,17 +56,23 @@ jobs:
           ' wide.txt
       - name: Compare 32-bit keys with the previous header
         run: |
-          make -s compare-pair ARGS="--set tuning --set set1 --set set2 --set set3 --set set4 --set set5 --set set6 --set set7 10000 100000 1000000 5000000" | tee comparisons.txt
+          make -s compare-pair ARGS="--set all 10000 100000 1000000 5000000" | tee comparisons.txt
           printf "\n### Signed 32-bit keys (ratios above 1 favour AHB)\n\n" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/    /' comparisons.txt >> "$GITHUB_STEP_SUMMARY"
+          # Two notices per size keep every input below the annotation limit.
           awk '
             /^n =/ {
               if (rows) print rows
-              rows="::notice title=" $3 " signed keys::"
+              n=$3
+              rows="::notice title=" n " signed keys::"
             }
-            /^input |x$/ {
-              rows=rows "%0A" $0
+            /^input / { header=$0 }
+            /^  mean, set2/ {
+              print rows "%0A" $0
+              rows="::notice title=" n " signed keys continued::" header
+              next
             }
+            /^input |x$/ { rows=rows "%0A" $0 }
             END { if (rows) print rows }
           ' comparisons.txt
       - name: Report route choices separately from timings

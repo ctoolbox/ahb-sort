@@ -66,6 +66,7 @@ static inline char *ahb_allocate(size_t bytes) {
     return p;
 }
 
+/* Override before inclusion to compare the two wide-key schedules. */
 #ifndef AHB_SMALL_DIGITS
 #if defined(__x86_64__) || defined(_M_X64)
 #define AHB_SMALL_DIGITS 1
@@ -125,6 +126,7 @@ static inline void AHB_Sort(int *arr, int size) {
 
 #define AHB_SORT_FN AHB_CONCAT(ahb_sort_, AHB_SUFFIX)
 #define AHB_INSERTION_FN AHB_CONCAT(ahb_insertion_sort_, AHB_SUFFIX)
+#define AHB_DISTANCE_FN AHB_CONCAT(ahb_distance_, AHB_SUFFIX)
 #define AHB_COMPARE_FN AHB_CONCAT(ahb_compare_, AHB_SUFFIX)
 #define AHB_SPARSE_FN AHB_CONCAT(ahb_sparse_sort_, AHB_SUFFIX)
 #define AHB_DIGITS_FN AHB_CONCAT(ahb_sort_digits_, AHB_SUFFIX)
@@ -151,6 +153,12 @@ static inline void AHB_Sort(int *arr, int size) {
  * width (a power of two). Unsigned subtraction gives the exact offset for any
  * pair of values, including ones whose difference overflows the signed type. */
 #define AHB_BUCKET_OF(x) ((size_t)(((AHB_U)(x) - min_u) >> shift))
+
+/* Subtract unsigned values so even the distance between the two
+ * extremes of a signed type fits. */
+static inline AHB_U AHB_DISTANCE_FN(AHB_T a, AHB_T b) {
+    return a > b ? (AHB_U)a - (AHB_U)b : (AHB_U)b - (AHB_U)a;
+}
 
 /* Helper for small arrays */
 static inline void AHB_INSERTION_FN(AHB_T *arr, size_t count) {
@@ -247,7 +255,7 @@ static void AHB_DIGITS_FN(AHB_T *arr, AHB_T *target, AHB_T *out, size_t count,
     memset(counts, 0, (lanes * passes + 1) * table * sizeof(*counts));
     size_t i;
     unsigned p;
-    if (passes > 3) {
+    if (sizeof(AHB_U) > 4 && passes > 3) {
         /* Four to seven passes. A single histogram keeps the working set
          * small for these wide, scattered keys. Use a constant loop bound
          * in each case so compilers can unroll the digit extraction. */
@@ -365,7 +373,7 @@ static void AHB_DIGITS_FN(AHB_T *arr, AHB_T *target, AHB_T *out, size_t count,
     if (source != out) memcpy(out, source, count * sizeof(AHB_T));
 }
 
-/* On x86-64, large 11-bit scatters were slower than an extra pass with
+/* On x86-64, large 11-bit scatters of wide keys lost to an extra pass with
  * smaller tables. For large wide arrays, partition on the high nine bits
  * first to keep subsequent passes local. Each bucket reuses the same
  * histogram and its original slice of arr. No allocation inside the loop. */
@@ -373,13 +381,10 @@ static int AHB_RADIX_FN(AHB_T *arr, size_t count, AHB_U min_u, unsigned bits) {
     unsigned passes = (bits + AHB_RADIX_DIGIT - 1) / AHB_RADIX_DIGIT;
     unsigned digit = (bits + passes - 1) / passes;
     unsigned high = 0;
-    if (AHB_SMALL_DIGITS && count >= 1000000 && digit == 11 && bits >= 31) {
-        if (bits <= 32) {
-            digit = 8;
-        } else {
-            if (bits > AHB_RADIX_SHORT_BITS && count >= ((size_t)1 << 22)) high = 9;
-            digit = 10;
-        }
+    if (AHB_SMALL_DIGITS && sizeof(AHB_U) > 4 && bits > AHB_RADIX_SHORT_BITS &&
+        count >= AHB_RADIX_LONG_MIN && digit == 11) {
+        if (count >= ((size_t)1 << 22)) high = 9;
+        digit = 10;
         passes = (bits - high + digit - 1) / digit;
     }
     const size_t partitions = high ? (size_t)1 << high : 0;
@@ -739,9 +744,12 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
             int inversions = (w[0] > w[1]) + (w[0] > w[2]) + (w[0] > w[3]) + (w[1] > w[2]) + (w[1] > w[3]) + (w[2] > w[3]);
             score += (unsigned)(inversions > 3 ? inversions - 3 : 3 - inversions);
             late += w[8] < w[0];
-            moving += (w[0] > w[8] ? (AHB_U)w[0] - (AHB_U)w[8] : (AHB_U)w[8] - (AHB_U)w[0]) > span / 1024;
-            far += (w[0] > w[1] ? (AHB_U)w[0] - (AHB_U)w[1] : (AHB_U)w[1] - (AHB_U)w[0]) > far_apart;
-            close_two += (w[0] > w[2] ? (AHB_U)w[0] - (AHB_U)w[2] : (AHB_U)w[2] - (AHB_U)w[0]) <= far_apart;
+            /* A fixed stride also covers ground quickly but preserves
+             * regular bucket access. Only count varying steps here. */
+            moving += AHB_DISTANCE_FN(w[0], w[8]) > span / 1024 &&
+                      (AHB_U)w[1] - (AHB_U)w[0] != (AHB_U)w[2] - (AHB_U)w[1];
+            far += AHB_DISTANCE_FN(w[0], w[1]) > far_apart;
+            close_two += AHB_DISTANCE_FN(w[0], w[2]) <= far_apart;
             if ((i * step) & 1) {
                 odd_up += w[0] < w[2];
                 even_up += w[1] < w[3];
@@ -784,6 +792,17 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
                 else backward++;
             }
             if (forward >= 48 || backward >= 48) interleaved = 1;
+        }
+
+        /* An even sample stride can see only the ordered half of an
+         * alternating input. Verify locality on the other half too. */
+        if (!(step & 1) && far >= 32 && close_two >= 48 && (local_order || interleaved)) {
+            unsigned other = 0;
+            for (i = 0; i < 64; i++) {
+                const AHB_T *w = arr + i * step;
+                other += AHB_DISTANCE_FN(w[1], w[3]) <= far_apart;
+            }
+            if (other < 16) local_order = interleaved = 0;
         }
     }
     /* Further reasons to keep the buckets, read off the sorted sample */
@@ -1152,6 +1171,7 @@ static inline void AHB_IMPL_FN(AHB_T *arr, size_t count) {
 #undef AHB_DIGITS_FN
 #undef AHB_RADIX_FN
 #undef AHB_BULK_FN
+#undef AHB_DISTANCE_FN
 #undef AHB_COMPARE_FN
 #undef AHB_INSERTION_FN
 #undef AHB_IMPL_FN

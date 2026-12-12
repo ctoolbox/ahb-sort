@@ -1,7 +1,7 @@
 /*
  * Template for experimental AHB_Sort variants. Include it once per variant
  * with these macros defined (all are #undef'd at the end). The including file
- * must provide ahbv_insertion_sort, ahbv_compare_ints and ahbv_clamp_index.
+ * must provide ahbv_insertion_sort and ahbv_compare_ints.
  *
  *   AHB_FN              name of the generated function (required)
  *   AHB_OPT_COUNTING    0 = off; C > 0 = plain counting sort when
@@ -153,7 +153,10 @@
 #if AHB_OPT_POW2
 #define AHBV_INDEX(x) ((int)(((uint32_t)(x) - min_u) >> shift))
 #else
-#define AHBV_INDEX(x) ahbv_clamp_index((int)(((uint32_t)(x) - min_u) * bucket_size_inv), bucket_count)
+static inline int AHBV_CAT(AHB_FN, _clamp_index)(int index, int bucket_count) {
+    return index >= bucket_count ? bucket_count - 1 : index;
+}
+#define AHBV_INDEX(x) AHBV_CAT(AHB_FN, _clamp_index)((int)(((uint32_t)(x) - min_u) * bucket_size_inv), bucket_count)
 #endif
 
 // Sorts arr in place. scratch is NULL or a buffer of at least size ints.

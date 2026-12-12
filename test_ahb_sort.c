@@ -629,7 +629,7 @@ static int check_routes(int *checks) {
     if (!a || !sorted) exit(2);
     int failures = 0;
     const uint64_t saved = rng_state;
-    enum { HASHED, MIXED, TAGGED, STRAY, WIDE, PARTITION, TAIL, PEAK, BATCH, BANDS, UNEVEN, FULL };
+    enum { HASHED, MIXED, TAGGED, STRAY, WIDE, PARTITION, TAIL, PEAK, BATCH, BANDS, UNEVEN, FULL, FIXED, ALTERNATING };
     static const struct {
         int kind;
         unsigned bits;
@@ -642,7 +642,9 @@ static int check_routes(int *checks) {
         {WIDE, 56, 1048576, 6}, {WIDE, 64, 1048577, AHB_SMALL_DIGITS ? 7 : 6},
         {TAIL, 0, 1024, 0}, {TAIL, 0, 65535, 0}, {PEAK, 0, 10001, 0},
         {BATCH, 0, 100000, 3}, {BANDS, 0, 100000, 3}, {UNEVEN, 0, 100000, 2},
-        {FULL, 32, 1000000, AHB_SMALL_DIGITS ? 4 : 3},
+        {FULL, 32, 1048576, 3},
+        {FIXED, 0, 1000000, 0}, {ALTERNATING, 0, 100000, 3},
+        {WIDE, 44, 1048576, AHB_SMALL_DIGITS ? 5 : 4},
 #if AHB_SMALL_DIGITS
         {PARTITION, 64, 1u << 22, 7},
 #endif
@@ -667,6 +669,8 @@ static int check_routes(int *checks) {
                 else if (kind == BATCH) a[i] = (i % 1000) * 1000000 + next_u64() % 1000;
                 else if (kind == BANDS) a[i] = (i % 2) * 1000000000 + next_u64() % 1500000;
                 else if (kind == UNEVEN) a[i] = next_u64() % 100000;
+                else if (kind == FIXED) a[i] = ((uint64_t)i * 7919 % n) * 400;
+                else if (kind == ALTERNATING) a[i] = i & 1 ? next_u64() >> 33 : i * 200;
                 else a[i] = ((next_u64() & 65535) << shift) | 123;
             }
             if (kind == TAIL) a[n - n / 8] = 0;
