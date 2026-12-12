@@ -36,6 +36,7 @@
 
 #ifdef AHB_REPORT
 static size_t depth, max_depth, allocations, live_bytes, peak_bytes, failures_to_allocate, fallbacks;
+static size_t reused, known_ranges;
 
 static void report(const char *event, size_t value, size_t detail) {
     if (!strcmp(event, "enter")) {
@@ -49,6 +50,8 @@ static void report(const char *event, size_t value, size_t detail) {
     } else if (!strcmp(event, "release")) {
         live_bytes -= value;
     } else {
+        reused += !strcmp(event, "reuse");
+        known_ranges += !strcmp(event, "known_range");
         failures_to_allocate += !strcmp(event, "allocation_failed");
         fallbacks += !strcmp(event, "fallback");
         if (depth == 1) printf(" %s(%zu,%zu)", event, value, detail);
@@ -679,10 +682,11 @@ static void run_size(int n, const bool *selected, bool check) {
             rng_state = 88172645463325252ULL + (uint64_t)input.seed;
             input.generate(data.data(), n);
             max_depth = allocations = peak_bytes = failures_to_allocate = fallbacks = 0;
+            reused = known_ranges = 0;
             printf("%-25s", input.name);
             AHB_Sort(data.data(), n);
-            printf(" depth=%zu allocs=%zu peak=%zu failed=%zu fallbacks=%zu\n",
-                   max_depth, allocations, peak_bytes, failures_to_allocate, fallbacks);
+            printf(" depth=%zu allocs=%zu peak=%zu reused=%zu known=%zu failed=%zu fallbacks=%zu\n",
+                   max_depth, allocations, peak_bytes, reused, known_ranges, failures_to_allocate, fallbacks);
             if (depth || live_bytes || !std::is_sorted(data.begin(), data.end())) failures++;
         }
     }
