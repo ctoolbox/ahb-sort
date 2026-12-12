@@ -38,15 +38,36 @@ jobs:
           echo "Comparing $GITHUB_SHA with $REF on $cpu using GCC $(gcc -dumpfullversion)." >> "$GITHUB_STEP_SUMMARY"
       - name: Compare wide keys on the same runner
         run: |
-          make -s compare-wide ARGS="100000 1048576 5000000" | tee wide.txt
+          make -s compare-wide ARGS="--seeds 7 100000 1048576 5000000" | tee wide.txt
           printf "\n### Unsigned 64-bit keys (milliseconds)\n\n" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/    /' wide.txt >> "$GITHUB_STEP_SUMMARY"
-          awk '$1 == 5000000 {print "::notice title=Wide keys::n bits shape AHB LSD MSD previous (ms) " $0}' wide.txt
+          # Keep one notice per size so the public annotations include every size.
+          awk '
+            /^seed offset/ { seed=$3 }
+            $1 ~ /^[0-9]+$/ {
+              if (n != $1) {
+                if (n) print rows
+                n=$1
+                rows="::notice title=" n " wide keys::seed n bits shape AHB LSD MSD previous (ms)"
+              }
+              rows=rows "%0A" seed " " $0
+            }
+            END { if (n) print rows }
+          ' wide.txt
       - name: Compare 32-bit keys with the dense-bulk version and other sorts
         run: |
           make -s compare ARGS="--set set1 --set set3 --set set4 --set set5 --set set7 100000 1000000 5000000" | tee comparisons.txt
           printf "\n### Signed 32-bit keys (ratios above 1 favour AHB)\n\n" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/    /' comparisons.txt >> "$GITHUB_STEP_SUMMARY"
-          awk '/^n =/ {n=$3} /mean,|hashed counter|low 16 bits zero|one third one value|half few, half random|half duplicates|jitter and swaps|mixed direction batches/ {print "::notice title=" n " keys::" $0}' comparisons.txt
+          awk '
+            /^n =/ {
+              if (rows) print rows
+              rows="::notice title=" $3 " signed keys::"
+            }
+            /^input |mean,|hashed counter|low 16 bits zero|one third one value|half few, half random|half duplicates|jitter and swaps|mixed direction batches|tagged pages|rising, interleaved/ {
+              rows=rows "%0A" $0
+            }
+            END { if (rows) print rows }
+          ' comparisons.txt
       - name: Report route choices separately from timings
         run: make trace ARGS="--set all 100000 1000000 5000000"

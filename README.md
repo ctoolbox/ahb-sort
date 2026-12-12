@@ -256,6 +256,22 @@ Run `make compare-wide REF=3a1e209 ARGS="100000 1048576 5000000"` to compare uns
 
 Results depend on the input and seed. On the main benchmark's full-width signed generator, a separate paired run at 5M measured 27.19 ms against 26.61 ms for the previous header. The new route has a clearer advantage on the intermediate widths.
 
+#### Sensitivity to the input sample
+
+To repeat the 5M unsigned comparison across seven seeds, run `make compare-wide REF=3a1e209 ARGS="--seeds 7 5000000"`. The two ARM64 runs below used starting states from `88172645463325252` through `88172645463325258`. Each entry is the median of seven ratios of previous time to current time, with the same input for each pair.
+
+| Input | First run | Second run |
+|---|---:|---:|
+| Uniform, 34 bits | 1.61× | 1.61× |
+| Uniform, 44 bits | 1.38× | 1.38× |
+| Uniform, 45 bits | 1.28× | 1.28× |
+| Uniform, 55 bits | 1.09× | 1.09× |
+| Uniform, 56 bits | 1.04× | 1.04× |
+| Uniform, 64 bits | 0.96× | 0.96× |
+| Skewed, 64 bits | 1.17× | 1.17× |
+
+For uniform full-width keys, the default seed gave the largest gain. Tracing the bucket route with the longer radix passes disabled showed 8,192 buckets for that seed and 1,024 for the other six. The sample determines whether the old route treats the data as evenly spread. The default-seed result therefore overstates the typical gain for this input.
+
 ## Performance Summary 🎯
 
 1. **Where it shines**

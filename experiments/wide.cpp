@@ -1,7 +1,8 @@
 // Compare AHB with two candidate routes on wide unsigned keys.
 // Each route discovers the range, allocates its own scratch and is checked
-// against std::sort. Run with make wide [ARGS="1000000 5000000"].
+// against std::sort. Run with make wide [ARGS="--seeds 7 1000000 5000000"].
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -94,9 +95,9 @@ static void msd(Key *a, size_t n) {
     delete[] scratch;
 }
 
-static void measure(size_t n, unsigned bits, bool skew) {
+static void measure(size_t n, unsigned bits, bool skew, unsigned seed) {
     std::vector<Key> input(n), work(n);
-    Key state = 88172645463325252ULL;
+    Key state = 88172645463325252ULL + seed;
     for (Key &x : input) {
         state ^= state << 13;
         state ^= state >> 7;
@@ -135,17 +136,37 @@ static void measure(size_t n, unsigned bits, bool skew) {
     std::fflush(stdout);
 }
 
+static uint32_t positive(const char *arg) {
+    uint32_t value = 0;
+    const char *end = arg + std::strlen(arg);
+    auto result = std::from_chars(arg, end, value);
+    if (result.ec != std::errc{} || result.ptr != end || !value) {
+        std::fprintf(stderr, "usage: wide [--seeds count] [size ...] (positive 32-bit integers)\n");
+        std::exit(2);
+    }
+    return value;
+}
+
 int main(int argc, char **argv) {
+    int first = 1;
+    unsigned seeds = 1;
+    if (argc > 2 && !std::strcmp(argv[1], "--seeds")) {
+        seeds = positive(argv[2]);
+        first = 3;
+    }
+    std::vector<size_t> sizes;
+    for (int i = first; i < argc; ++i) sizes.push_back(positive(argv[i]));
+    if (sizes.empty()) sizes.push_back(1000000);
     std::printf("       n bits shape      AHB ms    LSD ms    MSD ms");
 #ifdef AHB_PREVIOUS
     std::printf("    old ms");
 #endif
     std::puts("");
-    for (int i = 1; i < argc || i == 1; ++i) {
-        char *end = nullptr;
-        unsigned long n = argc == 1 ? 1000000 : std::strtoul(argv[i], &end, 10);
-        if ((end && *end) || !n || n > UINT32_MAX) return 2;
-        for (unsigned bits : {34u, 44u, 45u, 55u, 56u, 64u}) measure(n, bits, false);
-        measure(n, 64, true);
+    for (size_t n : sizes) {
+        for (unsigned seed = 0; seed < seeds; ++seed) {
+            if (seeds > 1) std::printf("seed offset %u\n", seed);
+            for (unsigned bits : {34u, 44u, 45u, 55u, 56u, 64u}) measure(n, bits, false, seed);
+            measure(n, 64, true, seed);
+        }
     }
 }
