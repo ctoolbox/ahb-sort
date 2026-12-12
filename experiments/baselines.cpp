@@ -10,7 +10,7 @@
 // pdqsort.h and ska_sort.hpp are not part of this repository. `make baselines`
 // downloads them into experiments/third_party/.
 //
-// The inputs are the six shapes of the main benchmark plus nine sets of other
+// The inputs are the six shapes of the main benchmark plus ten sets of other
 // shapes. Each set was written to be an independent check and was then used
 // to tune or fix the sort, except where its comment says otherwise.
 //
@@ -18,7 +18,7 @@
 // header, linked in as ahb_previous(); see `make compare` in the Makefile.
 //
 // Usage: baselines [--check] [--set NAME]... [size ...]
-//        sets: tuning set1 set2 set3 set4 set5 set6 set7 set8 set9 all      default: tuning and set3
+//        sets: tuning set1 set2 set3 set4 set5 set6 set7 set8 set9 set10 all      default: tuning and set3
 //        default sizes: 100000 1000000 5000000
 
 #include <algorithm>
@@ -491,6 +491,73 @@ static void q_flips(int *a, int n) {
     }
 }
 
+// Set 10. Reserved before the sparse counting experiments.
+static void r_catalog(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t limit = i < n - n / 7 ? 113 : 701;
+        a[i] = (int)((next_u32() % limit) * 2654435761u);
+    }
+}
+static void r_returns(int *a, int n) {
+    for (int i = 0; i < n; ++i)
+        a[i] = i % 103 ? (int)((next_u32() % 59) * 70000001u) : (int)next_u32();
+}
+static void r_windows(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        int base = (int)((uint64_t)i * 23 / n);
+        a[i] = (int)((base * 17 + next_u32() % 31) * 10000019u);
+    }
+}
+static void r_colors(int *a, int n) {
+    for (int i = 0; i < n; ++i) a[i] = (int)((next_u32() % 343) * 0x010101u);
+}
+static void r_extreme(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        int d = (int)(next_u32() % 733);
+        a[i] = next_u32() & 1 ? INT_MAX - d : INT_MIN + d;
+    }
+}
+static void r_fade(int *a, int n) {
+    for (int i = 0; i < n; ++i)
+        a[i] = (next_u32() % (uint32_t)n < (uint32_t)i) ? 42 : (int)next_u32();
+}
+static void r_holes(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t v = next_u32() % 10000000;
+        a[i] = (int)((v / 1000) * 100003u + v % 1000);
+    }
+}
+static void r_pingpong(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t tick = (uint32_t)i * 29u + next_u32() % 1000;
+        a[i] = (int)(i % 3 ? tick : ~tick);
+    }
+}
+static void r_duplicates(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t v = (uint32_t)(i / 9) * 199u;
+        a[i] = (int)(v ^ (next_u32() % 64));
+    }
+}
+static void r_spans(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        unsigned bits = (unsigned)((uint64_t)i * 24 / n);
+        a[i] = (int)(next_u32() >> bits);
+    }
+}
+static void r_routes(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t route = (next_u32() % 37) << 26;
+        a[i] = (int)(route | ((uint32_t)i & 0x03ffffffu));
+    }
+}
+static void r_pagecold(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t v = next_u32();
+        a[i] = (int)((v & 0xfffc0000u) | (v % 19 == 0 ? 12345u : 37u));
+    }
+}
+
 // `seed` keeps each input's data the same whichever sets are selected.
 static const struct {
     const char *set;
@@ -620,6 +687,18 @@ static const struct {
     {"set9", "alternating masks", 109, q_floors},
     {"set9", "quadratic bursts", 110, q_bursts},
     {"set9", "single bit flips", 111, q_flips},
+    {"set10", "growing catalog", 120, r_catalog},
+    {"set10", "periodic returns", 121, r_returns},
+    {"set10", "overlapping windows", 122, r_windows},
+    {"set10", "343 colors", 123, r_colors},
+    {"set10", "extreme pairs", 124, r_extreme},
+    {"set10", "fading noise", 125, r_fade},
+    {"set10", "gapped intervals", 126, r_holes},
+    {"set10", "two up one down", 127, r_pingpong},
+    {"set10", "perturbed plateaus", 128, r_duplicates},
+    {"set10", "shrinking span", 129, r_spans},
+    {"set10", "37 routes", 130, r_routes},
+    {"set10", "rare page tag", 131, r_pagecold},
 };
 static const int INPUT_COUNT = (int)(sizeof(inputs) / sizeof(inputs[0]));
 
@@ -668,7 +747,7 @@ static void print_mean(const char *label, const double *log_sum, int count) {
     printf("\n");
 }
 
-static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6", "set7", "set8", "set9"};
+static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6", "set7", "set8", "set9", "set10"};
 static const int SET_COUNT = (int)(sizeof(set_names) / sizeof(set_names[0]));
 
 static void run_size(int n, const bool *selected, bool check) {
@@ -763,7 +842,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (set < 0) {
-            fprintf(stderr, "usage: %s [--check] [--set tuning|set1|set2|set3|set4|set5|set6|set7|set8|set9|all]... [size ...]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--check] [--set tuning|set1|set2|set3|set4|set5|set6|set7|set8|set9|set10|all]... [size ...]\n", argv[0]);
             return 2;
         }
         selected[set] = any_set = true;
