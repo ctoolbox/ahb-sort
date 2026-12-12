@@ -157,6 +157,8 @@ static inline void AHB_Sort(int *arr, int size) {
 #define AHB_INSERTION_FN AHB_CONCAT(ahb_insertion_sort_, AHB_SUFFIX)
 #define AHB_DISTANCE_FN AHB_CONCAT(ahb_distance_, AHB_SUFFIX)
 #define AHB_COMPARE_FN AHB_CONCAT(ahb_compare_, AHB_SUFFIX)
+#define AHB_SLOT_FN AHB_CONCAT(ahb_sparse_slot_, AHB_SUFFIX)
+#define AHB_SPILL_FN AHB_CONCAT(ahb_sparse_spill_, AHB_SUFFIX)
 #define AHB_SPARSE_FN AHB_CONCAT(ahb_sparse_sort_, AHB_SUFFIX)
 #define AHB_DIGITS_FN AHB_CONCAT(ahb_sort_digits_, AHB_SUFFIX)
 #define AHB_RADIX_FN AHB_CONCAT(ahb_radix_sort_, AHB_SUFFIX)
@@ -208,16 +210,66 @@ static int AHB_COMPARE_FN(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-/* Sort for arrays with few distinct values: count each distinct value in a
- * small hash table, sort the distinct values, and write each one back as
- * many times as it occurred. Returns 1 if it sorted the array. Returns 0,
- * leaving the array untouched, if it met more than 256 distinct values or
- * could not allocate the table; *scanned is then the number of elements it
- * got through first. */
+static inline void AHB_SORT_FN(AHB_T *arr, size_t count);
+
+/* At most one eighth of the table is occupied. A nonzero count marks
+ * an occupied slot, so a lookup never reads an uninitialized key. */
+#define AHB_SLOTS 4096
+static inline size_t AHB_SLOT_FN(AHB_T value, const AHB_T *keys, const uint32_t *counts) {
+    size_t slot = AHB_HASH(value);
+    while (counts[slot] && keys[slot] != value) slot = (slot + 1) & (AHB_SLOTS - 1);
+    return slot;
+}
+
+/* Once the table is full, keep counting hits and gather exceptions in a
+ * bounded buffer. Return the number of exceptions, or zero on failure.
+ * The first element is a known miss. Never modify arr until success. */
+static size_t AHB_SPILL_FN(AHB_T *arr, size_t count, size_t start,
+                           const AHB_T *keys, uint32_t *counts) {
+    /* Skip the extra scan if the range of keys is still growing. */
+    const size_t step = (count - start) / 64;
+    unsigned unseen = 0;
+    for (size_t j = 0; j < 64; j++) {
+        size_t slot = AHB_SLOT_FN(arr[start + j * step + step / 2], keys, counts);
+        if (!counts[slot] && ++unseen > 8) return 0;
+    }
+
+    const size_t limit = count / 16;
+    const size_t bytes = ahb_workspace_size(limit, sizeof(AHB_T), 0, 1);
+    AHB_T *spill = (AHB_T *)ahb_allocate(bytes);
+    if (!spill) return 0;
+
+    size_t misses = 0;
+    for (size_t j = start; j < count; j++) {
+        AHB_T value = arr[j];
+        size_t slot = AHB_SLOT_FN(value, keys, counts);
+        if (counts[slot]) {
+            counts[slot]++;
+        } else if (misses < limit) {
+            spill[misses++] = value;
+        } else {
+            AHB_EVENT(spill_rejected, count, misses + 1);
+            misses = 0;
+            break;
+        }
+    }
+    if (misses) {
+        memcpy(arr + count - misses, spill, misses * sizeof(AHB_T));
+        AHB_EVENT(sparse_spill, count, misses);
+    }
+    AHB_EVENT(release, bytes, 0);
+    free(spill);
+    return misses;
+}
+
+/* Sort a small set of distinct keys and expand their counts. On overflow
+ * keep a long counted prefix, or try separating occasional unknown keys.
+ * On failure leave arr untouched and report where the table filled. */
 static int AHB_SPARSE_FN(AHB_T *arr, size_t count, size_t *scanned) {
-    enum { AHB_SLOTS = 4096, AHB_MAX_DISTINCT = 256 };
+    /* Insertion sorting 512 distinct keys costs too much on small arrays. */
+    const size_t capacity = count < 8192 ? 256 : count < 16384 ? count / 32 : 512;
     size_t keys_bytes = AHB_SLOTS * sizeof(AHB_T);
-    size_t distinct_bytes = AHB_MAX_DISTINCT * sizeof(AHB_T);
+    size_t distinct_bytes = capacity * sizeof(AHB_T);
     const size_t bytes = keys_bytes + distinct_bytes + AHB_SLOTS * sizeof(uint32_t);
     char *memory = ahb_allocate(bytes);
     *scanned = 0;
@@ -229,34 +281,52 @@ static int AHB_SPARSE_FN(AHB_T *arr, size_t count, size_t *scanned) {
     size_t distinct_count = 0;
     memset(counts, 0, AHB_SLOTS * sizeof(uint32_t));
 
-    /* A slot is in use when its count is non-zero. Collisions move on to the
-     * next slot; the table is at most one sixteenth full, so runs stay short. */
     size_t i;
     for (i = 0; i < count; i++) {
         AHB_T value = arr[i];
-        size_t slot = AHB_HASH(value);
-        while (counts[slot] && keys[slot] != value) slot = (slot + 1) & (AHB_SLOTS - 1);
+        size_t slot = AHB_SLOT_FN(value, keys, counts);
         if (!counts[slot]) {
-            if (distinct_count == AHB_MAX_DISTINCT) break;
+            if (distinct_count == capacity) break;
             keys[slot] = value;
             distinct[distinct_count++] = value;
         }
         counts[slot]++;
     }
 
+    *scanned = i;
     int sorted = i == count;
+    if (!sorted && count >= 16384) {
+        if (count - i <= count / 2) {
+            sorted = 1;
+        } else if (i >= 8 * capacity) {
+            /* Only try a second scan after substantial repetition. */
+            size_t misses = AHB_SPILL_FN(arr, count, i, keys, counts);
+            if (misses) {
+                i = count - misses;
+                sorted = 1;
+            }
+        }
+    }
+    /* The recursive sort handles at most half the input. During the merge,
+     * the gap from out to tail equals the number of counted keys left.
+     * Any tail left after the last key is already in its final position. */
     if (sorted) {
-        AHB_EVENT(sparse, count, distinct_count);
+        AHB_T *tail = arr + i;
+        if (i != count) {
+            AHB_EVENT(sparse_tail, count, count - i);
+            AHB_SORT_FN(tail, count - i);
+        } else {
+            AHB_EVENT(sparse, count, distinct_count);
+        }
         AHB_INSERTION_FN(distinct, distinct_count);
         AHB_T *out = arr;
         for (size_t d = 0; d < distinct_count; d++) {
             AHB_T value = distinct[d];
-            size_t slot = AHB_HASH(value);
-            while (keys[slot] != value) slot = (slot + 1) & (AHB_SLOTS - 1);
+            size_t slot = AHB_SLOT_FN(value, keys, counts);
+            while (tail != arr + count && *tail < value) *out++ = *tail++;
             for (uint32_t c = counts[slot]; c > 0; c--) *out++ = value;
         }
     }
-    *scanned = i;
     AHB_EVENT(release, bytes, 0);
     free(memory);
     return sorted;
@@ -455,8 +525,6 @@ static int AHB_RADIX_FN(AHB_T *arr, size_t count, AHB_U min_u, unsigned bits) {
     free(memory);
     return 1;
 }
-
-static inline void AHB_SORT_FN(AHB_T *arr, size_t count);
 
 /* Sort for arrays whose bulk sits in a narrow band of values, with the rest
  * anywhere: [low, low + width] is the band, as offsets from min_u. One pass
@@ -954,9 +1022,7 @@ static AHB_T *AHB_IMPL_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *
      *   - the array is close to sorted or made of sorted runs: it fills the
      *     buckets in sequence, which is already kind to the cache;
      *   - the sample falls into fewer than 32 of the 8192 buckets: the data
-     *     sits in a few clusters, and narrow buckets isolate those at once;
-     *   - the sparse sort got through more than half the array before giving
-     *     up: a few values dominate, and narrow buckets isolate those too. */
+     *     sits in a few clusters, and narrow buckets isolate those at once. */
     size_t target = count / 2;
     int capped = 0;
     if (spread) {
@@ -972,7 +1038,7 @@ static AHB_T *AHB_IMPL_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *
                 capped = 1;
             }
         }
-    } else if (count > ((size_t)1 << 21) && !ordered && sparse_scanned <= count / 2) {
+    } else if (count > ((size_t)1 << 21) && !ordered) {
         const AHB_U wide_width = span / 8192 + 1;
         unsigned occupied = 1;
         for (i = 1; i < 64; i++) {
@@ -1250,6 +1316,9 @@ static AHB_T *AHB_IMPL_FN(AHB_T *arr, size_t count, AHB_T *other, ahb_counters *
 #undef AHB_LOOK_MIN
 #undef AHB_FEW_BUCKETS
 #undef AHB_CROWDED
+#undef AHB_SLOTS
+#undef AHB_SLOT_FN
+#undef AHB_SPILL_FN
 #undef AHB_SPARSE_FN
 #undef AHB_DIGITS_FN
 #undef AHB_RADIX_FN

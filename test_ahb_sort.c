@@ -46,7 +46,7 @@ static void *hooked_calloc(size_t count, size_t size) {
 static struct {
     size_t depth, live, peak, max_depth;
     int crowded, fallback, failed, radix, bulk, buckets, compressed, diversity;
-    size_t passes, partitions;
+    size_t passes, partitions, sparse, sparse_tail, sparse_spill, spill_rejected;
     int merged, reversed, known_range, reused, stream_buckets, final_insertion;
 } trace;
 
@@ -70,6 +70,10 @@ static void observe(const char *event, size_t value, size_t detail) {
         if (value > detail) abort();
         trace.reused++;
     } else if (trace.depth == 1) {
+        if (!strcmp(event, "sparse")) trace.sparse = detail;
+        if (!strcmp(event, "sparse_tail")) trace.sparse_tail = detail;
+        if (!strcmp(event, "sparse_spill")) trace.sparse_spill = detail;
+        if (!strcmp(event, "spill_rejected")) trace.spill_rejected = detail;
         if (!strcmp(event, "stream_buckets")) trace.stream_buckets++;
         if (!strcmp(event, "final_insertion")) trace.final_insertion++;
         if (!strcmp(event, "crowded")) trace.crowded++;
@@ -628,6 +632,66 @@ static int check_legacy_entry_point(void) {
     return ok;
 }
 
+// Exercise sparse capacity, the half-array merge boundary and a sample
+// that admits both exactly enough exceptions and one too many.
+static int check_sparse(int *checks) {
+    enum { N = 32768, LIMIT = N / 16 };
+    static uint64_t input[N], sorted[N];
+    int failures = 0;
+    for (size_t t = 0; t < sizeof(types) / sizeof(*types); t++) {
+        const uint64_t top = types[t].top, step = (top / 513) | 1;
+        for (int shape = 0; shape < 8; shape++) {
+            size_t n = shape == 0 ? 4096 : shape == 1 ? 10240 : N;
+            size_t keys = shape == 0 ? 256 : shape == 1 ? 320 : 512;
+            for (size_t i = 0; i < n; i++) {
+                size_t k = (37 * i + 19 * ((i / keys) % 8)) % keys;
+                input[i] = k * step + step / 2;
+            }
+            if (shape == 3) input[n - 1] = 0;
+            if (shape == 4 || shape == 5) {
+                // Both extremes and ties with the counted prefix.
+                size_t start = n / 2 - (shape == 5);
+                for (size_t i = start; i < n; i++) {
+                    if ((i - start) % 3 != 2) input[i] = i % 2 ? top : 0;
+                }
+            }
+            if (shape >= 6) {
+                for (size_t j = 0; j < LIMIT + (shape == 7); j++)
+                    input[4096 + 13 * j] = j % 2 ? top - j : j;
+            }
+            memcpy(sorted, input, n * sizeof(*input));
+            qsort(sorted, n, sizeof(*sorted), compare_u64);
+            long allocations = 0;
+            for (long fail = -1; fail < allocations; fail++) {
+                allocation_index = 0;
+                const long before = injected_failures;
+                fail_first = fail_last = fail;
+                int ok = types[t].check(input, sorted, n);
+                fail_first = fail_last = -1;
+                if (fail == -1) {
+                    allocations = allocation_index;
+                    if (shape <= 2) ok = ok && trace.sparse == keys;
+                    if (shape == 3) ok = ok && trace.sparse_tail == 1;
+                    if (shape == 4) ok = ok && trace.sparse_tail == n / 2 && !trace.sparse_spill;
+                    if (shape == 5) ok = ok && !trace.sparse_tail && !trace.spill_rejected;
+                    if (shape == 6) ok = ok && trace.sparse_tail == LIMIT && trace.sparse_spill == LIMIT;
+                    if (shape == 7) ok = ok && !trace.sparse_tail && trace.spill_rejected == LIMIT + 1;
+                } else {
+                    ok = ok && injected_failures > before;
+                }
+                (*checks)++;
+                if (!ok) {
+                    failures++;
+                    printf("FAIL: %s sparse shape=%d fail=%ld keys=%zu tail=%zu spill=%zu rejected=%zu\n",
+                           types[t].name, shape, fail, trace.sparse, trace.sparse_tail,
+                           trace.sparse_spill, trace.spill_rejected);
+                }
+            }
+        }
+    }
+    return failures;
+}
+
 // Exercise sibling reuse, resizing, overlapping lifetimes at multiple
 // depths and gaps between children that write directly to their destination.
 static int check_bucket_workspace(int *checks) {
@@ -782,6 +846,7 @@ static int check_routes(int *checks) {
 int main(void) {
     int failures = 0, checks = 0;
 
+    failures += check_sparse(&checks);
     failures += check_bucket_workspace(&checks);
     failures += check_routes(&checks);
     checks++;
