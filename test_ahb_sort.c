@@ -46,8 +46,8 @@ static void *hooked_calloc(size_t count, size_t size) {
 static struct {
     size_t depth, live, peak, max_depth;
     int crowded, fallback, failed, radix, bulk, buckets, compressed, diversity;
-    size_t passes, partitions;
-    int merged, reversed;
+    size_t passes, partitions, sparse, sparse_tail, sparse_spill, spill_rejected;
+    int merged, reversed, known_range, reused, stream_buckets, final_insertion;
 } trace;
 
 static void observe(const char *event, size_t value, size_t detail) {
@@ -64,7 +64,18 @@ static void observe(const char *event, size_t value, size_t detail) {
     } else if (!strcmp(event, "release")) {
         if (value > trace.live) abort();
         trace.live -= value;
+    } else if (!strcmp(event, "known_range")) {
+        trace.known_range++;
+    } else if (!strcmp(event, "reuse")) {
+        if (value > detail) abort();
+        trace.reused++;
     } else if (trace.depth == 1) {
+        if (!strcmp(event, "sparse")) trace.sparse = detail;
+        if (!strcmp(event, "sparse_tail")) trace.sparse_tail = detail;
+        if (!strcmp(event, "sparse_spill")) trace.sparse_spill = detail;
+        if (!strcmp(event, "spill_rejected")) trace.spill_rejected = detail;
+        if (!strcmp(event, "stream_buckets")) trace.stream_buckets++;
+        if (!strcmp(event, "final_insertion")) trace.final_insertion++;
         if (!strcmp(event, "crowded")) trace.crowded++;
         if (!strcmp(event, "fallback")) trace.fallback++;
         if (!strcmp(event, "allocation_failed")) trace.failed++;
@@ -621,15 +632,131 @@ static int check_legacy_entry_point(void) {
     return ok;
 }
 
+// Exercise sparse capacity, the half-array merge boundary and a sample
+// that admits both exactly enough exceptions and one too many.
+static int check_sparse(int *checks) {
+    enum { N = 32768, LIMIT = N / 16 };
+    static uint64_t input[N], sorted[N];
+    int failures = 0;
+    for (size_t t = 0; t < sizeof(types) / sizeof(*types); t++) {
+        const uint64_t top = types[t].top, step = (top / 513) | 1;
+        for (int shape = 0; shape < 8; shape++) {
+            size_t n = shape == 0 ? 4096 : shape == 1 ? 10240 : N;
+            size_t keys = shape == 0 ? 256 : shape == 1 ? 320 : 512;
+            for (size_t i = 0; i < n; i++) {
+                size_t k = (37 * i + 19 * ((i / keys) % 8)) % keys;
+                input[i] = k * step + step / 2;
+            }
+            if (shape == 3) input[n - 1] = 0;
+            if (shape == 4 || shape == 5) {
+                // Both extremes and ties with the counted prefix.
+                size_t start = n / 2 - (shape == 5);
+                for (size_t i = start; i < n; i++) {
+                    if ((i - start) % 3 != 2) input[i] = i % 2 ? top : 0;
+                }
+            }
+            if (shape >= 6) {
+                for (size_t j = 0; j < LIMIT + (shape == 7); j++)
+                    input[4096 + 13 * j] = j % 2 ? top - j : j;
+            }
+            memcpy(sorted, input, n * sizeof(*input));
+            qsort(sorted, n, sizeof(*sorted), compare_u64);
+            long allocations = 0;
+            for (long fail = -1; fail < allocations; fail++) {
+                allocation_index = 0;
+                const long before = injected_failures;
+                fail_first = fail_last = fail;
+                int ok = types[t].check(input, sorted, n);
+                fail_first = fail_last = -1;
+                if (fail == -1) {
+                    allocations = allocation_index;
+                    if (shape <= 2) ok = ok && trace.sparse == keys;
+                    if (shape == 3) ok = ok && trace.sparse_tail == 1;
+                    if (shape == 4) ok = ok && trace.sparse_tail == n / 2 && !trace.sparse_spill;
+                    if (shape == 5) ok = ok && !trace.sparse_tail && !trace.spill_rejected;
+                    if (shape == 6) ok = ok && trace.sparse_tail == LIMIT && trace.sparse_spill == LIMIT;
+                    if (shape == 7) ok = ok && !trace.sparse_tail && trace.spill_rejected == LIMIT + 1;
+                } else {
+                    ok = ok && injected_failures > before;
+                }
+                (*checks)++;
+                if (!ok) {
+                    failures++;
+                    printf("FAIL: %s sparse shape=%d fail=%ld keys=%zu tail=%zu spill=%zu rejected=%zu\n",
+                           types[t].name, shape, fail, trace.sparse, trace.sparse_tail,
+                           trace.sparse_spill, trace.spill_rejected);
+                }
+            }
+        }
+    }
+    return failures;
+}
+
+// Exercise sibling reuse, resizing, overlapping lifetimes at multiple
+// depths and gaps between children that write directly to their destination.
+static int check_bucket_workspace(int *checks) {
+    enum { N = 1000 };
+    uint64_t input[N], sorted[N];
+    int failures = 0;
+    for (size_t t = 0; t < sizeof(types) / sizeof(*types); t++) {
+        const uint64_t top = types[t].top;
+        for (int shape = 0; shape < 3; shape++) {
+            for (size_t i = 0; i < N; i++) {
+                if (shape == 0) {
+                    // Three dense 256-slot buckets and intervening singletons.
+                    input[i] = top - 110000 + (i < 900 ? 8192 + (i % 3) * 32768 + (i * 73 % 256)
+                                                       : (i - 900) * 1100);
+                } else if (shape == 1) {
+                    // Sparse children with two concentrations in each one.
+                    size_t group = i < 160 ? 0 : i < 440 ? 1 : 2;
+                    input[i] = group * 60000000 + (i % 2) * 100000 + (i * 53 % 431);
+                } else {
+                    input[i] = (i ^ 1) * 1000;
+                }
+            }
+            if (shape < 2) input[N - 1] = shape == 0 ? top : 130000000;
+            memcpy(sorted, input, sizeof(input));
+            qsort(sorted, N, sizeof(*sorted), compare_u64);
+            long allocations = 0;
+            for (long fail = -1; fail <= allocations; fail++) {
+                allocation_index = 0;
+                const long before = injected_failures;
+                // Fail each allocation separately, then every allocation
+                // after the root to exercise the in-place fallback.
+                fail_first = fail == allocations ? 1 : fail;
+                fail_last = fail == allocations ? LONG_MAX : fail;
+                int ok = types[t].check(input, sorted, N);
+                fail_first = fail_last = -1;
+                if (fail == -1) {
+                    allocations = allocation_index;
+                    ok = ok && trace.buckets;
+                    if (shape == 0) ok = ok && trace.known_range == 3 && trace.reused == 2 && allocations == 2;
+                    if (shape == 1) ok = ok && trace.max_depth >= 3 && trace.reused;
+                    if (shape == 2) ok = ok && trace.final_insertion && allocations == 1;
+                } else if (fail < allocations || allocations > 1) {
+                    ok = ok && injected_failures > before;
+                }
+                (*checks)++;
+                if (!ok) {
+                    failures++;
+                    printf("FAIL: %s workspace shape=%d fail=%ld depth=%zu allocs=%ld known=%d reused=%d\n",
+                           types[t].name, shape, fail, trace.max_depth, allocation_index, trace.known_range, trace.reused);
+                }
+            }
+        }
+    }
+    return failures;
+}
+
 // Exercise the actual dispatch thresholds, including the first failed
 // allocation. Independent generator state keeps other pattern seeds stable.
 static int check_routes(int *checks) {
-    const size_t capacity = AHB_SMALL_DIGITS ? (1u << 22) : (1u << 20) + 1;
+    const size_t capacity = AHB_SMALL_DIGITS ? (1u << 22) : (1u << 21) + 64;
     uint64_t *a = malloc(capacity * sizeof(*a)), *sorted = malloc(capacity * sizeof(*sorted));
     if (!a || !sorted) exit(2);
     int failures = 0;
     const uint64_t saved = rng_state;
-    enum { HASHED, MIXED, TAGGED, STRAY, WIDE, PARTITION, TAIL, PEAK, BATCH, BANDS, UNEVEN, FULL, FIXED, ALTERNATING };
+    enum { HASHED, MIXED, TAGGED, STRAY, WIDE, PARTITION, TAIL, PEAK, BATCH, BANDS, UNEVEN, FULL, FIXED, ALTERNATING, STREAM, TIGHT };
     static const struct {
         int kind;
         unsigned bits;
@@ -645,6 +772,7 @@ static int check_routes(int *checks) {
         {FULL, 32, 1048576, 3},
         {FIXED, 0, 1000000, 0}, {ALTERNATING, 0, 100000, 3},
         {WIDE, 44, 1048576, AHB_SMALL_DIGITS ? 5 : 4},
+        {STREAM, 0, (1u << 21) + 64, 0}, {TIGHT, 0, 100000, 3},
 #if AHB_SMALL_DIGITS
         {PARTITION, 64, 1u << 22, 7},
 #endif
@@ -670,6 +798,8 @@ static int check_routes(int *checks) {
                 else if (kind == BANDS) a[i] = (i % 2) * 1000000000 + next_u64() % 1500000;
                 else if (kind == UNEVEN) a[i] = next_u64() % 100000;
                 else if (kind == FIXED) a[i] = ((uint64_t)i * 7919 % n) * 400;
+                else if (kind == STREAM) a[i] = ((i & 1) * (n / 2) + i / 2) * 100 + next_u64() % 300;
+                else if (kind == TIGHT) a[i] = (next_u64() % 50000) + (i % 3 ? 1000000000 : 0);
                 else if (kind == ALTERNATING) a[i] = i & 1 ? next_u64() >> 33 : i * 200;
                 else a[i] = ((next_u64() & 65535) << shift) | 123;
             }
@@ -692,6 +822,7 @@ static int check_routes(int *checks) {
                 else if (fail) ok = ok && trace.failed && trace.fallback;
                 else if (kind == TAIL) ok = ok && trace.merged;
                 else if (kind == PARTITION) ok = ok && trace.partitions == 512 && trace.passes == cases[c].passes && allocation_index == 1;
+                else if (kind == STREAM) ok = ok && trace.stream_buckets && trace.final_insertion && allocation_index == 1;
                 else if (kind == TAGGED) ok = ok && trace.compressed;
                 else if (kind == STRAY) ok = ok && !trace.compressed;
                 else if (!cases[c].passes) ok = ok && trace.buckets;
@@ -715,6 +846,8 @@ static int check_routes(int *checks) {
 int main(void) {
     int failures = 0, checks = 0;
 
+    failures += check_sparse(&checks);
+    failures += check_bucket_workspace(&checks);
     failures += check_routes(&checks);
     checks++;
     if (ahb_workspace_size(SIZE_MAX / 4 + 1, 4, 1, 4) ||

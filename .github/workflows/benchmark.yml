@@ -3,7 +3,7 @@ name: Native benchmarks
 on:
   workflow_dispatch:
   push:
-    branches: [codex/native-benchmarks]
+    branches: [codex/native-benchmarks, codex/bucket-workspace]
     paths:
       - .github/workflows/benchmark.yml
       - ahb_sort.h
@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      REF: 50f6fcd6c7b33220da7b6654ef2ecaee67d81bb7
+      REF: 77f7d5d5bc0fd2e3147688edbe630e1df570be3f
     defaults:
       run:
         shell: bash
@@ -38,7 +38,7 @@ jobs:
           echo "Comparing $GITHUB_SHA with $REF on $cpu using GCC $(gcc -dumpfullversion)." >> "$GITHUB_STEP_SUMMARY"
       - name: Compare wide keys with the previous header
         run: |
-          make -s compare-wide ARGS="--seeds 3 1048576 5000000" | tee wide.txt
+          make -s compare-wide ARGS="--seeds 3 100000 1048576 5000000" | tee wide.txt
           printf "\n### Unsigned 64-bit keys (milliseconds)\n\n" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/    /' wide.txt >> "$GITHUB_STEP_SUMMARY"
           # Keep one notice per size so the public annotations include every size.
@@ -67,7 +67,7 @@ jobs:
               rows="::notice title=" n " signed keys::"
             }
             /^input / { header=$0 }
-            /^  mean, set2/ {
+            /^  mean, set4/ {
               print rows "%0A" $0
               rows="::notice title=" n " signed keys continued::" header
               next
@@ -76,4 +76,7 @@ jobs:
             END { if (rows) print rows }
           ' comparisons.txt
       - name: Report route choices separately from timings
-        run: make trace ARGS="--set set4 --set set7 100000 1000000 5000000"
+        run: |
+          make -s trace ARGS="--set set1 --set set2 --set set3 --set set4 --set set5 --set set6 --set set7 --set set8 100000 5000000" | tee trace.txt
+          printf "\n### Allocation counts and peak workspace in bytes\n\n" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' trace.txt >> "$GITHUB_STEP_SUMMARY"
