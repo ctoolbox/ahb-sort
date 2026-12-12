@@ -95,7 +95,69 @@ static void msd(Key *a, size_t n) {
     delete[] scratch;
 }
 
-static void measure(size_t n, unsigned bits, bool skew, unsigned seed) {
+// Sweep fixed digit widths, optionally partitioning by the top High bits.
+// After partitioning, each slice can use the original array as its other
+// buffer. The high bits are known, so only the remaining digits need work.
+template<unsigned Digit, unsigned High = 0>
+static void candidate(Key *a, size_t n) {
+    Key low;
+    unsigned bits = width(a, n, low);
+    constexpr unsigned size = 1u << Digit, mask = size - 1;
+    const unsigned remaining = bits > High ? bits - High : 0;
+    const unsigned passes = (remaining + Digit - 1) / Digit;
+    Key *scratch = new Key[n];
+    uint32_t end[1u << High] = {};
+    if constexpr (High) {
+        for (size_t i = 0; i < n; ++i) ++end[(a[i] - low) >> remaining];
+        uint32_t sum = 0;
+        for (auto &pos : end) {
+            uint32_t count = pos;
+            pos = sum;
+            sum += count;
+        }
+        for (size_t i = 0; i < n; ++i) scratch[end[(a[i] - low) >> remaining]++] = a[i];
+    } else {
+        end[0] = (uint32_t)n;
+    }
+    uint32_t hist[(64 + Digit - 1) / Digit][size];
+    size_t start = 0;
+    for (size_t stop : end) {
+        if (start == stop) continue;
+        Key *source = (High ? scratch : a) + start;
+        Key *target = (High ? a : scratch) + start;
+        size_t length = stop - start;
+        std::memset(hist, 0, passes * sizeof(hist[0]));
+        for (size_t i = 0; i < length; ++i) {
+            Key x = source[i] - low;
+            for (unsigned p = 0; p < passes; ++p) {
+                ++hist[p][x & mask];
+                x >>= Digit;
+            }
+        }
+        for (unsigned p = 0; p < passes; ++p) {
+            unsigned shift = p * Digit;
+            if (hist[p][((source[0] - low) >> shift) & mask] == length) continue;
+            uint32_t sum = 0;
+            for (auto &pos : hist[p]) {
+                uint32_t count = pos;
+                pos = sum;
+                sum += count;
+            }
+            for (size_t i = 0; i < length; ++i) {
+                Key x = source[i];
+                target[hist[p][((x - low) >> shift) & mask]++] = x;
+            }
+            std::swap(source, target);
+        }
+        if (source != a + start) std::memcpy(a + start, source, length * sizeof(Key));
+        start = stop;
+    }
+    delete[] scratch;
+}
+
+template<size_t count>
+static void measure(size_t n, unsigned bits, bool skew, unsigned seed, const Sort (&sorts)[count],
+                    unsigned rounds) {
     std::vector<Key> input(n), work(n);
     Key state = 88172645463325252ULL + seed;
     for (Key &x : input) {
@@ -107,16 +169,9 @@ static void measure(size_t n, unsigned bits, bool skew, unsigned seed) {
     }
     auto expected = input;
     std::sort(expected.begin(), expected.end());
-    const Sort sorts[] = {
-        ahb_sort_u64, wide_lsd, msd,
-#ifdef AHB_PREVIOUS
-        ahb_previous64,
-#endif
-    };
-    constexpr unsigned count = sizeof(sorts) / sizeof(*sorts);
     double best[count];
     for (double &ms : best) ms = 1e30;
-    for (unsigned round = 0; round < 2 * count; ++round) {
+    for (unsigned round = 0; round < rounds; ++round) {
         for (unsigned j = 0; j < count; ++j) {
             unsigned s = (round + j) % count;
             work = input;
@@ -141,7 +196,7 @@ static uint32_t positive(const char *arg) {
     const char *end = arg + std::strlen(arg);
     auto result = std::from_chars(arg, end, value);
     if (result.ec != std::errc{} || result.ptr != end || !value) {
-        std::fprintf(stderr, "usage: wide [--seeds count] [size ...] (positive 32-bit integers)\n");
+        std::fprintf(stderr, "usage: wide [--sweep] [--seeds count] [size ...] (positive 32-bit integers)\n");
         std::exit(2);
     }
     return value;
@@ -150,23 +205,46 @@ static uint32_t positive(const char *arg) {
 int main(int argc, char **argv) {
     int first = 1;
     unsigned seeds = 1;
-    if (argc > 2 && !std::strcmp(argv[1], "--seeds")) {
-        seeds = positive(argv[2]);
-        first = 3;
+    bool sweep = first < argc && !std::strcmp(argv[first], "--sweep");
+    if (sweep) ++first;
+    if (first + 1 < argc && !std::strcmp(argv[first], "--seeds")) {
+        seeds = positive(argv[first + 1]);
+        first += 2;
     }
     std::vector<size_t> sizes;
     for (int i = first; i < argc; ++i) sizes.push_back(positive(argv[i]));
     if (sizes.empty()) sizes.push_back(1000000);
-    std::printf("       n bits shape      AHB ms    LSD ms    MSD ms");
+    const Sort sorts[] = {
+        ahb_sort_u64, wide_lsd, msd,
 #ifdef AHB_PREVIOUS
-    std::printf("    old ms");
+        ahb_previous64,
 #endif
-    std::puts("");
+    };
+    const Sort variants[] = {
+        ahb_sort_u64, candidate<8>, candidate<9>, candidate<10>, candidate<11>,
+        candidate<9, 6>, candidate<9, 9>, candidate<10, 6>, candidate<10, 9>
+    };
+    if (sweep) {
+        std::puts("       n bits shape      AHB ms      LSD8      LSD9     LSD10     LSD11       6+9       9+9      6+10      9+10");
+    } else {
+        std::printf("       n bits shape      AHB ms    LSD ms    MSD ms");
+#ifdef AHB_PREVIOUS
+        std::printf("    old ms");
+#endif
+        std::puts("");
+    }
     for (size_t n : sizes) {
         for (unsigned seed = 0; seed < seeds; ++seed) {
             if (seeds > 1) std::printf("seed offset %u\n", seed);
-            for (unsigned bits : {34u, 44u, 45u, 55u, 56u, 64u}) measure(n, bits, false, seed);
-            measure(n, 64, true, seed);
+            if (sweep) {
+                for (unsigned bits : {44u, 55u, 64u}) measure(n, bits, false, seed, variants, 5);
+                measure(n, 64, true, seed, variants, 5);
+            } else {
+                constexpr unsigned rounds = 2 * sizeof(sorts) / sizeof(*sorts);
+                for (unsigned bits : {34u, 44u, 45u, 55u, 56u, 64u})
+                    measure(n, bits, false, seed, sorts, rounds);
+                measure(n, 64, true, seed, sorts, rounds);
+            }
         }
     }
 }

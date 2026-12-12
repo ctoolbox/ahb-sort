@@ -26,4 +26,5 @@ jobs:
           make release/baselines release/wide debug/trace
           ./release/baselines --check --set all 20000
           ./release/wide 65537
+          ./release/wide --sweep 65537
           ./debug/trace --set set5 100000

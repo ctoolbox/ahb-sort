@@ -18,7 +18,7 @@
 // header, linked in as ahb_previous(); see `make compare` in the Makefile.
 //
 // Usage: baselines [--check] [--set NAME]... [size ...]
-//        sets: tuning set1 set2 set3 set4 set5 set6 set7 all      default: tuning and set3
+//        sets: tuning set1 set2 set3 set4 set5 set6 set7 set8 all      default: tuning and set3
 //        default sizes: 100000 1000000 5000000
 
 #include <algorithm>
@@ -342,6 +342,77 @@ static void y_funnels(int *a, int n) {
     }
 }
 
+// Set 8. Keep independent of dispatch tuning through the wide-key work.
+static void z_deadlines(int *a, int n) {
+    for (int i = 0; i < n; ++i) a[i] = (int)((uint32_t)i * 300u + next_u32() % 60001);
+}
+static void z_shards(int *a, int n) {
+    uint32_t seq[13] = {};
+    for (int i = 0; i < n; ++i) {
+        unsigned shard = next_u32() % 13;
+        a[i] = (int)((shard << 28) | (++seq[shard] & 0x0fffffffu));
+    }
+}
+static void z_missing(int *a, int n) {
+    for (int i = 0; i < n; ++i)
+        a[i] = next_u32() % 7 ? (int)(next_u32() % 40001) - 20000 : INT_MIN;
+}
+static void z_runs(int *a, int n) {
+    for (int i = 0; i < n; ) {
+        int value = (int)next_u32();
+        int len = std::min(n - i, 1 + (int)(next_u32() % 53));
+        std::fill_n(a + i, len, value);
+        i += len;
+    }
+}
+static void z_stripes(int *a, int n) {
+    for (int i = 0; i < n; ++i) a[i] = (int)((next_u32() & 0xffff0000u) | (i % 3));
+}
+static void z_gaps(int *a, int n) {
+    for (int i = 0; i < n; ++i) a[i] = (int)((next_u32() % 700001) * 6001u);
+}
+static void z_delta(int *a, int n) {
+    uint32_t value = 0;
+    for (int i = 0; i < n; ++i) {
+        if (next_u32() % 503 == 0) value = next_u32();
+        value += next_u32() % 101 - 50;
+        a[i] = (int)value;
+    }
+}
+static void z_window(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t block = (uint32_t)(i / 317);
+        a[i] = (int)((block * 2654435761u & 0xfff00000u) | (next_u32() & 0xfffffu));
+    }
+}
+static void z_powers(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t base = 1u << (next_u32() % 32);
+        a[i] = (int)(base + (next_u32() % 9) - 4u);
+    }
+}
+static void z_squares(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t x = next_u32() >> 16;
+        a[i] = (int)(x * x);
+    }
+}
+static void z_inversions(int *a, int n) {
+    for (int i = 0; i < n; ++i) a[i] = (int)(next_u32() >> 2);
+    std::sort(a, a + n);
+    for (int i = 0; i < n; ) {
+        int len = std::min(n - i, 1 + (int)(next_u32() % 197));
+        std::reverse(a + i, a + i + len);
+        i += len;
+    }
+}
+static void z_recent(int *a, int n) {
+    for (int i = 0; i < n; ++i) {
+        int history = std::min(i, 16384);
+        a[i] = history && next_u32() % 4 ? a[i - 1 - (int)(next_u32() % history)] : (int)next_u32();
+    }
+}
+
 // `seed` keeps each input's data the same whichever sets are selected.
 static const struct {
     const char *set;
@@ -447,6 +518,18 @@ static const struct {
     {"set7", "wrapping counter", 9, y_ring},
     {"set7", "mixed direction batches", 10, y_batches},
     {"set7", "expanding range", 11, y_funnels},
+    {"set8", "jittered deadlines", 80, z_deadlines},
+    {"set8", "13 shard sequences", 81, z_shards},
+    {"set8", "missing readings", 82, z_missing},
+    {"set8", "repeated runs", 83, z_runs},
+    {"set8", "three page tags", 84, z_stripes},
+    {"set8", "odd stride", 85, z_gaps},
+    {"set8", "walk with resets", 86, z_delta},
+    {"set8", "shuffled windows", 87, z_window},
+    {"set8", "near powers of two", 88, z_powers},
+    {"set8", "squares", 89, z_squares},
+    {"set8", "local reversals", 90, z_inversions},
+    {"set8", "recent repeats", 91, z_recent},
 };
 static const int INPUT_COUNT = (int)(sizeof(inputs) / sizeof(inputs[0]));
 
@@ -474,7 +557,8 @@ static void measure(int input, int n, int rounds, double best[]) {
 
     for (int s = 0; s < SORT_COUNT; s++) best[s] = 1e300;
     for (int round = 0; round < rounds; round++) {
-        for (int s = 0; s < SORT_COUNT; s++) {
+        for (int j = 0; j < SORT_COUNT; j++) {
+            int s = (round + j) % SORT_COUNT;
             for (int c = 0; c < copies; c++) memcpy(work.data() + (size_t)c * n, source.data(), (size_t)n * sizeof(int));
             double start = now_ms();
             for (int c = 0; c < copies; c++) sorts[s].sort(work.data() + (size_t)c * n, n);
@@ -494,7 +578,7 @@ static void print_mean(const char *label, const double *log_sum, int count) {
     printf("\n");
 }
 
-static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6", "set7"};
+static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6", "set7", "set8"};
 static const int SET_COUNT = (int)(sizeof(set_names) / sizeof(set_names[0]));
 
 static void run_size(int n, const bool *selected, bool check) {
@@ -588,7 +672,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (set < 0) {
-            fprintf(stderr, "usage: %s [--check] [--set tuning|set1|set2|set3|set4|set5|set6|set7|all]... [size ...]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--check] [--set tuning|set1|set2|set3|set4|set5|set6|set7|set8|all]... [size ...]\n", argv[0]);
             return 2;
         }
         selected[set] = any_set = true;

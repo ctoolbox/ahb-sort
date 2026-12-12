@@ -98,7 +98,7 @@ If 48 of the 64 samples fit in a band narrower than an eighth of the element cou
 
 ## Inputs Outside the Tuning Set 🧪
 
-The thresholds in the sort were chosen by timing the six inputs above, so those numbers flatter it. Seven further sets of shapes are in `experiments/baselines.cpp`. Sets 1–6 have since been used for tuning or regression checks. Set 7 was written before the latest performance changes and first timed on ARM64 after the changes were complete. The same code was subsequently tested on x86-64.
+The thresholds in the sort were chosen by timing the six inputs above, so those numbers flatter it. Eight further sets of shapes are in `experiments/baselines.cpp`. Sets 1–6 have since been used for tuning or regression checks. Set 7 was written before the latest performance changes and first timed on ARM64 after the changes were complete. The same code was subsequently tested on x86-64.
 
 ### Changes on the earlier inputs
 
@@ -442,7 +442,7 @@ make test       # correctness tests against qsort, with AddressSanitizer and UBS
 make benchmark  # the benchmark behind the numbers above
 make fuzz       # randomized comparison against qsort, with the same sanitizers
 make variants   # timing comparison of experimental variants (see experiments/)
-make check-baselines  # sanitized comparison on all 98 inputs at 20,000
+make check-baselines  # sanitized comparison on all 110 inputs at 20,000
 make trace ARGS="--set set5 5000000"  # inspect decisions without timing
 make wide ARGS="1000000 5000000"     # 64-bit LSD and MSD alternatives
 make compare-wide REF=3a1e209 ARGS="5000000"

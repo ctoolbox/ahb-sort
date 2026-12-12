@@ -36,9 +36,9 @@ jobs:
           cpu=$(lscpu | awk -F ': +' '/^Model name:/ {print $2}')
           echo "::notice title=Runner::$cpu, GCC $(gcc -dumpfullversion)"
           echo "Comparing $GITHUB_SHA with $REF on $cpu using GCC $(gcc -dumpfullversion)." >> "$GITHUB_STEP_SUMMARY"
-      - name: Compare wide keys on the same runner
+      - name: Sweep digit widths and high-bit partitions
         run: |
-          make -s compare-wide ARGS="--seeds 7 100000 1048576 5000000" | tee wide.txt
+          make -s wide ARGS="--sweep --seeds 3 1048576 5000000" | tee wide.txt
           printf "\n### Unsigned 64-bit keys (milliseconds)\n\n" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/    /' wide.txt >> "$GITHUB_STEP_SUMMARY"
           # Keep one notice per size so the public annotations include every size.
@@ -48,7 +48,7 @@ jobs:
               if (n != $1) {
                 if (n) print rows
                 n=$1
-                rows="::notice title=" n " wide keys::seed n bits shape AHB LSD MSD previous (ms)"
+                rows="::notice title=" n " wide keys::seed n bits shape AHB LSD8 LSD9 LSD10 LSD11 6+9 9+9 6+10 9+10 (ms)"
               }
               rows=rows "%0A" seed " " $0
             }
@@ -56,7 +56,7 @@ jobs:
           ' wide.txt
       - name: Compare 32-bit keys with the dense-bulk version and other sorts
         run: |
-          make -s compare ARGS="--set set1 --set set3 --set set4 --set set5 --set set7 100000 1000000 5000000" | tee comparisons.txt
+          make -s compare ARGS="--set set1 --set set3 --set set4 --set set5 --set set7 1000000" | tee comparisons.txt
           printf "\n### Signed 32-bit keys (ratios above 1 favour AHB)\n\n" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/    /' comparisons.txt >> "$GITHUB_STEP_SUMMARY"
           awk '
@@ -70,4 +70,4 @@ jobs:
             END { if (rows) print rows }
           ' comparisons.txt
       - name: Report route choices separately from timings
-        run: make trace ARGS="--set all 100000 1000000 5000000"
+        run: make trace ARGS="--set set4 --set set7 100000 1000000 5000000"
