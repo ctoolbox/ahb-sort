@@ -10,15 +10,15 @@
 // pdqsort.h and ska_sort.hpp are not part of this repository. `make baselines`
 // downloads them into experiments/third_party/.
 //
-// The inputs are the six shapes of the main benchmark plus six sets of other
+// The inputs are the six shapes of the main benchmark plus seven sets of other
 // shapes. Each set was written to be an independent check and was then used
 // to tune or fix the sort, except where its comment says otherwise.
 //
 // Built with -DAHB_PREVIOUS, the program also times an earlier version of the
 // header, linked in as ahb_previous(); see `make compare` in the Makefile.
 //
-// Usage: baselines [--set NAME]... [size ...]
-//        sets: tuning set1 set2 set3 set4 set5 set6 all      default: tuning and set3
+// Usage: baselines [--check] [--set NAME]... [size ...]
+//        sets: tuning set1 set2 set3 set4 set5 set6 set7 all      default: tuning and set3
 //        default sizes: 100000 1000000 5000000
 
 #include <algorithm>
@@ -33,6 +33,28 @@
 
 #include "third_party/pdqsort.h"
 #include "third_party/ska_sort.hpp"
+
+#ifdef AHB_REPORT
+static size_t depth, max_depth, live_bytes, peak_bytes, failures_to_allocate, fallbacks;
+
+static void report(const char *event, size_t value, size_t detail) {
+    if (!strcmp(event, "enter")) {
+        if (++depth > max_depth) max_depth = depth;
+    } else if (!strcmp(event, "leave")) {
+        --depth;
+    } else if (!strcmp(event, "allocate")) {
+        live_bytes += value;
+        peak_bytes = std::max(peak_bytes, live_bytes);
+    } else if (!strcmp(event, "release")) {
+        live_bytes -= value;
+    } else {
+        failures_to_allocate += !strcmp(event, "allocation_failed");
+        fallbacks += !strcmp(event, "fallback");
+        if (depth == 1) printf(" %s(%zu,%zu)", event, value, detail);
+    }
+}
+#define AHB_TRACE report
+#endif
 
 extern "C" {
 #include "../ahb_sort.h"
@@ -230,7 +252,7 @@ static void g_block_shuffled(int *a, int n) { for (int i = 0; i < n; i++) a[i] =
 static void g_four_rising(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i % 4) * 500000000 + i * 20; }
 static void g_descending_runs(int *a, int n) { int base = 0; for (int i = 0; i < n; i++) { if (i % 1000 == 0) base = (int)(next_u32() % 2000000000); a[i] = base - (i % 1000) * 10; } }
 static void g_half_duplicates(int *a, int n) { static int v[1000]; for (int i = 0; i < 1000; i++) v[i] = (int)(next_u32() >> 1); for (int i = 0; i < n; i++) a[i] = (next_u32() & 1) ? v[next_u32() % 1000] : (int)(next_u32() >> 1); }
-static void g_signed_wide(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)(next_u32() % 4000000001u) - 2000000000; }
+static void g_signed_wide(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)((int64_t)(next_u32() % 4000000001u) - 2000000000); }
 static void g_noisy_staircase(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (i / 100) * 1000 + (int)(next_u32() % 50000); }
 static void g_bit_reversed(int *a, int n) { for (int i = 0; i < n; i++) { uint32_t x = (uint32_t)i, r = 0; for (int k = 0; k < 23; k++) { r = (r << 1) | (x & 1); x >>= 1; } a[i] = (int)r * 200; } }
 static void g_cauchy(int *a, int n) { for (int i = 0; i < n; i++) { double v = tan(PI * (next_unit() - 0.5)) * 1e6; a[i] = v > 2e9 ? 2000000000 : v < -2e9 ? -2000000000 : (int)v; } }
@@ -264,6 +286,61 @@ static void x_blocks_of_16_reversed(int *a, int n) { for (int i = 0; i < n; i++)
 static void x_drifting_walk(int *a, int n) { int x = 0; for (int i = 0; i < n; i++) { x += (int)(next_u32() % 2001) - 1000; a[i] = 100000000 + i * 300 + x; } }
 static void x_ninety_nine_one_value(int *a, int n) { for (int i = 0; i < n; i++) a[i] = next_u32() % 100 ? 777777777 : (int)(next_u32() >> 1); }
 static void x_coarse_grid(int *a, int n) { for (int i = 0; i < n; i++) a[i] = (int)((next_u32() & 0xFFFF) << 12) + (int)(next_u32() & 15); }
+
+// Set 7: held out until the classification, aligned-key and wide-key
+// experiments are finished. Use unsigned arithmetic for modular sequences.
+static void y_epoch_ticks(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = (int)((next_u32() % 86400) * 10000u + 123);
+}
+static void y_jitter(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = (int)((uint32_t)i * 32 + next_u32() % 97);
+    for (int i = 0; i < n / 50; i++) std::swap(a[next_u32() % n], a[next_u32() % n]);
+}
+static void y_warehouse(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = (int)((next_u32() % 4096) * 524288u + next_u32() % 32);
+}
+static void y_tagged_pages(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = (int)((next_u32() & 0xFFFF8000u) | 0x531u);
+}
+static void y_sparse_flags(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = (int)(next_u32() & 0x81111111u);
+}
+static void y_alternating_blocks(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = (i / 127) % 2 ? (int)next_u32() : (int)(next_u32() % 11);
+}
+static void y_five_streams(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = (int)((i % 5) * 350000000u + (uint32_t)i * 17);
+}
+static void y_mirrored(int *a, int n) {
+    for (int i = 0; i < n; i += 2) {
+        a[i] = (int)(next_u32() >> 1);
+        if (i + 1 < n) a[i + 1] = -a[i];
+    }
+}
+static void y_sentinels(int *a, int n) {
+    for (int i = 0; i < n; i++) {
+        unsigned r = next_u32() % 10;
+        a[i] = r < 2 ? INT_MIN : r < 4 ? INT_MAX : (int)next_u32();
+    }
+}
+static void y_ring(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = (int)((uint32_t)i * 1000003u);
+}
+static void y_batches(int *a, int n) {
+    for (int i = 0; i < n; i++) a[i] = (int)next_u32();
+    for (int i = 0; i < n; ) {
+        int length = std::min(n - i, 1 + (int)(next_u32() % 8192));
+        std::sort(a + i, a + i + length);
+        if (next_u32() & 1) std::reverse(a + i, a + i + length);
+        i += length;
+    }
+}
+static void y_funnels(int *a, int n) {
+    for (int i = 0; i < n; i++) {
+        uint32_t mask = (1u << (1 + (unsigned)((uint64_t)i * 30 / n))) - 1;
+        a[i] = (int)(next_u32() & mask);
+    }
+}
 
 // `seed` keeps each input's data the same whichever sets are selected.
 static const struct {
@@ -358,6 +435,18 @@ static const struct {
     {"set6", "drifting walk", 9, x_drifting_walk},
     {"set6", "99% one value", 10, x_ninety_nine_one_value},
     {"set6", "coarse grid", 11, x_coarse_grid},
+    {"set7", "clock ticks", 0, y_epoch_ticks},
+    {"set7", "jitter and swaps", 1, y_jitter},
+    {"set7", "4096 narrow clusters", 2, y_warehouse},
+    {"set7", "tagged pages", 3, y_tagged_pages},
+    {"set7", "sparse flags", 4, y_sparse_flags},
+    {"set7", "alternating blocks", 5, y_alternating_blocks},
+    {"set7", "five rising streams", 6, y_five_streams},
+    {"set7", "mirrored pairs", 7, y_mirrored},
+    {"set7", "two sentinels", 8, y_sentinels},
+    {"set7", "wrapping counter", 9, y_ring},
+    {"set7", "mixed direction batches", 10, y_batches},
+    {"set7", "expanding range", 11, y_funnels},
 };
 static const int INPUT_COUNT = (int)(sizeof(inputs) / sizeof(inputs[0]));
 
@@ -376,7 +465,7 @@ static int failures = 0;
 static void measure(int input, int n, int rounds, double best[]) {
     // A single sort of a small array is too short to time, so small arrays
     // are sorted as several copies in a row and the time is divided.
-    const int copies = n < 100000 ? 200000 / n + 1 : 1;
+    const int copies = rounds > 1 && n < 100000 ? 200000 / n + 1 : 1;
     std::vector<int> source(n), expected, work((size_t)n * copies);
     rng_state = 88172645463325252ULL + (uint64_t)inputs[input].seed;
     inputs[input].generate(source.data(), n);
@@ -405,13 +494,46 @@ static void print_mean(const char *label, const double *log_sum, int count) {
     printf("\n");
 }
 
-static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6"};
+static const char *const set_names[] = {"tuning", "set3", "set1", "set2", "set4", "set5", "set6", "set7"};
 static const int SET_COUNT = (int)(sizeof(set_names) / sizeof(set_names[0]));
 
-static void run_size(int n, const bool *selected) {
+static void run_size(int n, const bool *selected, bool check) {
+#ifdef AHB_REPORT
+    printf("\nn = %d, outer decisions and total resources\n", n);
+    for (int set = 0; set < SET_COUNT; set++) {
+        if (!selected[set]) continue;
+        for (const auto &input : inputs) {
+            if (strcmp(input.set, set_names[set])) continue;
+            std::vector<int> data(n);
+            rng_state = 88172645463325252ULL + (uint64_t)input.seed;
+            input.generate(data.data(), n);
+            max_depth = peak_bytes = failures_to_allocate = fallbacks = 0;
+            printf("%-25s", input.name);
+            AHB_Sort(data.data(), n);
+            printf(" depth=%zu peak=%zu failed=%zu fallbacks=%zu\n",
+                   max_depth, peak_bytes, failures_to_allocate, fallbacks);
+            if (depth || live_bytes || !std::is_sorted(data.begin(), data.end())) failures++;
+        }
+    }
+    return;
+#endif
     int rounds = n >= 1000000 ? 9 : 31;
     scratch.assign(n, 0);
 
+    if (check) {
+        int checked = 0;
+        for (int set = 0; set < SET_COUNT; set++) {
+            if (!selected[set]) continue;
+            for (int in = 0; in < INPUT_COUNT; in++) {
+                if (strcmp(inputs[in].set, set_names[set])) continue;
+                double best[SORT_COUNT];
+                measure(in, n, 1, best);
+                checked++;
+            }
+        }
+        printf("Checked %d sorts on %d inputs at n=%d\n", SORT_COUNT, checked, n);
+        return;
+    }
     printf("\nn = %d   (best of %d rounds; AHB in ms, then each sort's time / AHB's: above 1 means AHB is faster)\n", n, rounds);
     printf("%-24s %8s", "input", sorts[0].name);
     for (int s = 1; s < SORT_COUNT; s++) printf(" %10s", sorts[s].name);
@@ -443,9 +565,13 @@ static void run_size(int n, const bool *selected) {
 int main(int argc, char **argv) {
     static const int default_sizes[] = {100000, 1000000, 5000000};
     bool selected[SET_COUNT] = {false};
-    bool any_set = false;
+    bool any_set = false, check = false;
     std::vector<int> sizes;
     for (int a = 1; a < argc; a++) {
+        if (!strcmp(argv[a], "--check")) {
+            check = true;
+            continue;
+        }
         int set = -1;
         if (strcmp(argv[a], "--set") == 0 && a + 1 < argc) {
             a++;
@@ -462,14 +588,14 @@ int main(int argc, char **argv) {
             continue;
         }
         if (set < 0) {
-            fprintf(stderr, "usage: %s [--set tuning|set1|set2|set3|set4|set5|set6|all]... [size ...]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--check] [--set tuning|set1|set2|set3|set4|set5|set6|set7|all]... [size ...]\n", argv[0]);
             return 2;
         }
         selected[set] = any_set = true;
     }
     if (!any_set) selected[0] = selected[1] = true;  // tuning and set3
     if (sizes.empty()) sizes.assign(default_sizes, default_sizes + 3);
-    for (int n : sizes) run_size(n, selected);
+    for (int n : sizes) run_size(n, selected, check);
     if (failures) printf("\n%d outputs were WRONG\n", failures);
     return failures ? 1 : 0;
 }

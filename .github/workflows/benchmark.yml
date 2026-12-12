@@ -1,0 +1,52 @@
+name: Native benchmarks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/native-benchmarks]
+    paths:
+      - .github/workflows/benchmark.yml
+      - ahb_sort.h
+      - experiments/baselines.cpp
+      - experiments/wide.cpp
+      - Makefile
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      REF: 3a1e2091f09fa043d36f32701beff720930a4596
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Record native x86-64 environment
+        run: |
+          test "$(uname -m)" = x86_64
+          lscpu
+          gcc --version
+          g++ --version
+          cpu=$(lscpu | awk -F ': +' '/^Model name:/ {print $2}')
+          echo "::notice title=Runner::$cpu, GCC $(gcc -dumpfullversion)"
+          echo "Comparing $GITHUB_SHA with $REF on $cpu using GCC $(gcc -dumpfullversion)." >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare wide keys on the same runner
+        run: |
+          make -s compare-wide ARGS="100000 1048576 5000000" | tee wide.txt
+          printf "\n### Unsigned 64-bit keys (milliseconds)\n\n" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' wide.txt >> "$GITHUB_STEP_SUMMARY"
+          awk '$1 == 5000000 {print "::notice title=Wide keys::n bits shape AHB LSD MSD previous (ms) " $0}' wide.txt
+      - name: Compare 32-bit keys with the dense-bulk version and other sorts
+        run: |
+          make -s compare ARGS="--set set1 --set set3 --set set4 --set set5 --set set7 100000 1000000 5000000" | tee comparisons.txt
+          printf "\n### Signed 32-bit keys (ratios above 1 favour AHB)\n\n" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' comparisons.txt >> "$GITHUB_STEP_SUMMARY"
+          awk '/^n =/ {n=$3} /mean,|hashed counter|low 16 bits zero|one third one value|half few, half random|half duplicates|jitter and swaps|mixed direction batches/ {print "::notice title=" n " keys::" $0}' comparisons.txt
+      - name: Report route choices separately from timings
+        run: make trace ARGS="--set all 100000 1000000 5000000"

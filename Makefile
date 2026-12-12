@@ -60,6 +60,13 @@ $(VARIANT_TARGET): experiments/variant_bench.c experiments/ahb_variant.inc ahb_s
 	@mkdir -p $(RELEASE_DIR)
 	$(CC) $(CFLAGS) $< -o $@ -lm
 
+$(RELEASE_DIR)/wide: experiments/wide.cpp ahb_sort.h
+	@mkdir -p $(RELEASE_DIR)
+	$(CXX) $(CFLAGS) -std=c++17 $< -o $@
+
+wide: $(RELEASE_DIR)/wide
+	./$(RELEASE_DIR)/wide $(ARGS)
+
 variants: $(VARIANT_TARGET)
 	./$(VARIANT_TARGET)
 
@@ -71,6 +78,9 @@ $(FUZZ_TARGET): experiments/fuzz.c ahb_sort.h
 	$(CC) $(TEST_CFLAGS) $< -o $@ -lm
 
 fuzz: $(FUZZ_TARGET)
+	./$(FUZZ_TARGET) 32 1
+	./$(FUZZ_TARGET) 32 17
+	./$(FUZZ_TARGET) 32 100
 	./$(FUZZ_TARGET)
 
 # Comparison against stronger baselines: std::sort, pdqsort, ska_sort and two
@@ -82,17 +92,42 @@ THIRD_PARTY = experiments/third_party
 # The two -Wno flags silence warnings from inside ska_sort.hpp
 BASELINES_CXXFLAGS = -std=c++17 -Wall -Wextra -Wno-deprecated-declarations -Wno-implicit-fallthrough -O3 -march=native -mtune=native
 
+# Pin the bytes accepted from upstream, including previously cached files.
+BASELINE_HEADERS = $(THIRD_PARTY)/pdqsort.h $(THIRD_PARTY)/ska_sort.hpp
+PDQ_SHA = 1916aff237fc7ecc638dec6397662334552a1b6f823fa65011a8dfe831237fc0
+SKA_SHA = 440456435f9052998bd48fbc501870ce3975bcff400b906783768694f37264ca
+verify-headers: $(BASELINE_HEADERS)
+	@printf '%s  %s\n' $(PDQ_SHA) $(THIRD_PARTY)/pdqsort.h $(SKA_SHA) $(THIRD_PARTY)/ska_sort.hpp | shasum -a 256 -c -
+
 $(THIRD_PARTY)/pdqsort.h:
 	@mkdir -p $(THIRD_PARTY)
-	curl -sfL -o $@ https://raw.githubusercontent.com/orlp/pdqsort/master/pdqsort.h
+	curl -sfL -o $@.tmp https://raw.githubusercontent.com/orlp/pdqsort/master/pdqsort.h
+	@echo "$(PDQ_SHA)  $@.tmp" | shasum -a 256 -c -
+	mv $@.tmp $@
 
 $(THIRD_PARTY)/ska_sort.hpp:
 	@mkdir -p $(THIRD_PARTY)
-	curl -sfL -o $@ https://raw.githubusercontent.com/skarupke/ska_sort/master/ska_sort.hpp
+	curl -sfL -o $@.tmp https://raw.githubusercontent.com/skarupke/ska_sort/master/ska_sort.hpp
+	@echo "$(SKA_SHA)  $@.tmp" | shasum -a 256 -c -
+	mv $@.tmp $@
 
-$(BASELINES_TARGET): experiments/baselines.cpp ahb_sort.h $(THIRD_PARTY)/pdqsort.h $(THIRD_PARTY)/ska_sort.hpp
+$(BASELINES_TARGET): experiments/baselines.cpp ahb_sort.h $(BASELINE_HEADERS) | verify-headers
 	@mkdir -p $(RELEASE_DIR)
 	$(CXX) $(BASELINES_CXXFLAGS) $< -o $@
+
+$(DEBUG_DIR)/trace: experiments/baselines.cpp ahb_sort.h $(BASELINE_HEADERS) | verify-headers
+	@mkdir -p $(DEBUG_DIR)
+	$(CXX) $(BASELINES_CXXFLAGS) -DAHB_REPORT $< -o $@
+
+$(DEBUG_DIR)/check_baselines: experiments/baselines.cpp ahb_sort.h $(BASELINE_HEADERS) | verify-headers
+	@mkdir -p $(DEBUG_DIR)
+	$(CXX) $(BASELINES_CXXFLAGS) $(TEST_CFLAGS) $< -o $@
+
+check-baselines: $(DEBUG_DIR)/check_baselines
+	./$(DEBUG_DIR)/check_baselines --check --set all 20000
+
+trace: $(DEBUG_DIR)/trace
+	./$(DEBUG_DIR)/trace $(ARGS)
 
 baselines: $(BASELINES_TARGET)
 	./$(BASELINES_TARGET)
@@ -103,9 +138,17 @@ REF ?= origin/main
 COMPARE_TARGET = $(RELEASE_DIR)/baselines_compare
 PREVIOUS_DIR = $(RELEASE_DIR)/previous
 
-compare: $(THIRD_PARTY)/pdqsort.h $(THIRD_PARTY)/ska_sort.hpp
+previous-header:
 	@mkdir -p $(PREVIOUS_DIR)
 	git show $(REF):ahb_sort.h > $(PREVIOUS_DIR)/ahb_sort.h
+
+compare-wide: previous-header
+	printf '#include "ahb_sort.h"\nvoid ahb_previous64(uint64_t *a, size_t n) { ahb_sort_u64(a, n); }\n' > $(PREVIOUS_DIR)/wide.c
+	$(CC) $(CFLAGS) -c $(PREVIOUS_DIR)/wide.c -o $(PREVIOUS_DIR)/wide.o
+	$(CXX) $(CFLAGS) -std=c++17 -DAHB_PREVIOUS experiments/wide.cpp $(PREVIOUS_DIR)/wide.o -o $(RELEASE_DIR)/wide_compare
+	./$(RELEASE_DIR)/wide_compare $(ARGS)
+
+compare: verify-headers previous-header
 	printf '#include "ahb_sort.h"\nvoid ahb_previous(int *a, int n) { AHB_Sort(a, n); }\n' > $(PREVIOUS_DIR)/previous.c
 	$(CC) $(CFLAGS) -c $(PREVIOUS_DIR)/previous.c -o $(PREVIOUS_DIR)/previous.o
 	$(CXX) $(BASELINES_CXXFLAGS) -DAHB_PREVIOUS experiments/baselines.cpp $(PREVIOUS_DIR)/previous.o -o $(COMPARE_TARGET)
@@ -119,4 +162,4 @@ run_debug: debug
 run: release
 	./$(RELEASE_TARGET)
 
-.PHONY: all debug release clean benchmark test variants fuzz baselines compare run_debug run
+.PHONY: all debug release clean benchmark test variants wide fuzz trace verify-headers check-baselines baselines previous-header compare-wide compare run_debug run

@@ -41,11 +41,50 @@ static void *hooked_calloc(size_t count, size_t size) {
     return allocation_should_fail() ? NULL : calloc(count, size);
 }
 
+// Record the outer decision and make mismatched recursive calls or scratch
+// lifetimes fail the suite. No state is stored in the library itself.
+static struct {
+    size_t depth, live, peak, max_depth;
+    int crowded, fallback, failed, radix, bulk, buckets, compressed, diversity;
+    size_t passes;
+} trace;
+
+static void observe(const char *event, size_t value, size_t detail) {
+    if (!strcmp(event, "enter")) {
+        if (!trace.depth) memset(&trace, 0, sizeof(trace));
+        if (++trace.depth > trace.max_depth) trace.max_depth = trace.depth;
+    } else if (!strcmp(event, "leave")) {
+        if (!trace.depth) abort();
+        trace.depth--;
+        if (!trace.depth && trace.live) abort();
+    } else if (!strcmp(event, "allocate")) {
+        trace.live += value;
+        if (trace.live > trace.peak) trace.peak = trace.live;
+    } else if (!strcmp(event, "release")) {
+        if (value > trace.live) abort();
+        trace.live -= value;
+    } else if (trace.depth == 1) {
+        if (!strcmp(event, "crowded")) trace.crowded++;
+        if (!strcmp(event, "fallback")) trace.fallback++;
+        if (!strcmp(event, "allocation_failed")) trace.failed++;
+        if (!strcmp(event, "diversity")) trace.diversity++;
+        if (!strcmp(event, "radix")) {
+            trace.radix++;
+            trace.passes = detail;
+        }
+        if (!strcmp(event, "bulk")) trace.bulk++;
+        if (!strcmp(event, "buckets")) trace.buckets++;
+        if (!strcmp(event, "compressed")) trace.compressed++;
+    }
+}
+
+#define AHB_TRACE observe
 #define malloc(size) hooked_malloc(size)
 #define calloc(count, size) hooked_calloc(count, size)
 #include "ahb_sort.h"
 #undef malloc
 #undef calloc
+#undef AHB_TRACE
 
 // Deterministic xorshift generator so failures reproduce on every platform
 static uint64_t rng_state = 88172645463325252ULL;
@@ -578,8 +617,85 @@ static int check_legacy_entry_point(void) {
     return ok;
 }
 
+// Exercise the actual dispatch thresholds, including the first failed
+// allocation. Independent generator state keeps other pattern seeds stable.
+static int check_routes(int *checks) {
+    const size_t capacity = (1u << 20) + 1;
+    uint64_t *a = malloc(capacity * sizeof(*a)), *sorted = malloc(capacity * sizeof(*sorted));
+    if (!a || !sorted) exit(2);
+    int failures = 0;
+    const uint64_t saved = rng_state;
+    enum { HASHED, MIXED, TAGGED, STRAY, WIDE };
+    static const struct {
+        int kind;
+        unsigned bits;
+        size_t n, passes;
+    } cases[] = {
+        {HASHED, 31, 100000, 3}, {MIXED, 31, 100000, 3},
+        {TAGGED, 0, 100001, 0}, {STRAY, 0, 100001, 0},
+        {WIDE, 34, 65535, 0}, {WIDE, 34, 65536, 4}, {WIDE, 44, 65537, 4},
+        {WIDE, 45, 1048575, 0}, {WIDE, 45, 1048576, 5}, {WIDE, 55, 1048577, 5},
+        {WIDE, 56, 1048576, 6}, {WIDE, 64, 1048577, 6},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
+        const size_t n = cases[c].n;
+        const int kind = cases[c].kind;
+        for (size_t t = 0; t < sizeof(types) / sizeof(*types); t++) {
+            if (kind == WIDE && types[t].top == UINT32_MAX) continue;
+            const unsigned shift = types[t].top == UINT32_MAX ? 16 : 48;
+            rng_state = 88172645463325252ULL + c;
+            for (size_t i = 0; i < n; i++) {
+                if (kind == HASHED) a[i] = ((uint32_t)i * 2654435761u) >> 1;
+                else if (kind == MIXED) a[i] = next_u64() % 3 ? next_u64() >> 33 : 42;
+                else if (kind == WIDE) a[i] = next_u64() >> (64 - cases[c].bits);
+                else a[i] = ((next_u64() & 65535) << shift) | 123;
+            }
+            if (kind == STRAY) a[7] ^= 1; // not at a sample position
+            if (kind == WIDE) {
+                a[1] = 0;
+                a[n - 1] = UINT64_MAX >> (64 - cases[c].bits);
+            }
+            memcpy(sorted, a, n * sizeof(*a));
+            qsort(sorted, n, sizeof(*sorted), compare_u64);
+            for (int fail = 0; fail <= 1; fail++) {
+                allocation_index = 0;
+                fail_first = fail ? 0 : -1;
+                fail_last = fail ? LONG_MAX : -1;
+                int ok = types[t].check(a, sorted, n);
+                fail_first = fail_last = -1;
+                if (fail) ok = ok && trace.failed && trace.fallback;
+                else if (kind == TAGGED) ok = ok && trace.compressed;
+                else if (kind == STRAY) ok = ok && !trace.compressed;
+                else if (!cases[c].passes) ok = ok && trace.buckets;
+                else ok = ok && trace.passes == cases[c].passes && !trace.crowded;
+                if (!fail && kind == MIXED) ok = ok && trace.diversity;
+                (*checks)++;
+                if (!ok) {
+                    failures++;
+                    printf("FAIL: %s case %zu n=%zu fail=%d passes=%zu\n",
+                           types[t].name, c, n, fail, trace.passes);
+                }
+            }
+        }
+    }
+    rng_state = saved;
+    free(a);
+    free(sorted);
+    return failures;
+}
+
 int main(void) {
     int failures = 0, checks = 0;
+
+    failures += check_routes(&checks);
+    checks++;
+    if (ahb_workspace_size(SIZE_MAX / 4 + 1, 4, 1, 4) ||
+        ahb_workspace_size(1, 4, SIZE_MAX / 16 + 1, 16) ||
+        ahb_workspace_size(SIZE_MAX / 8, 8, 1, 8) ||
+        ahb_workspace_size(SIZE_MAX / 8, 8, 7, 1) != SIZE_MAX) {
+        failures++;
+        puts("FAIL: workspace size arithmetic");
+    }
 
     for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
         for (size_t p = 0; p < sizeof(patterns) / sizeof(patterns[0]); p++) {
@@ -665,14 +781,21 @@ int main(void) {
             fprintf(stderr, "out of memory\n");
             return 2;
         }
-        pat_heavy_tails(offsets, CROWDED_COUNT, 0);
+        // 1024 widely separated keys give >512 heavy buckets. A repeat at
+        // sampled positions forces a sparse attempt before bucket counting.
+        for (size_t i = 0; i < CROWDED_COUNT; i++) offsets[i] = (next_u64() % 1024) * 1000003;
+        offsets[CROWDED_COUNT / 64] = offsets[0];
         memcpy(sorted, offsets, CROWDED_COUNT * sizeof(uint64_t));
         qsort(sorted, CROWDED_COUNT, sizeof(uint64_t), compare_u64);
         for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
-            for (long first = 0; first < 4; first++) {
+            for (long first = -1; first <= 2; first++) {
                 allocation_index = 0;
                 fail_first = fail_last = first;
                 int ok = types[t].check(offsets, sorted, CROWDED_COUNT);
+                // Allocations are sparse, bucket and finally radix scratch.
+                ok = ok && trace.failed == (first >= 0) && trace.crowded == (first != 1)
+                     && trace.fallback == (first == 1 || first == 2)
+                     && trace.radix == (first < 1) && trace.peak > 0 && !trace.depth;
                 fail_first = fail_last = -1;
 
                 checks++;
@@ -701,6 +824,10 @@ int main(void) {
                     fail_first = first;
                     fail_last = every_later_one ? LONG_MAX : first;
                     int ok = types[t].check(offsets, sorted, ALLOCATION_COUNT);
+                    if (allocation_patterns[p] == pat_band_in_middle && first == 0)
+                        ok = ok && trace.failed && !trace.bulk;
+                    if (allocation_patterns[p] == pat_band_in_middle && first == 1)
+                        ok = ok && trace.bulk && trace.max_depth > 1;
                     fail_first = fail_last = -1;
 
                     checks++;
